@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# tool-sandbox — run a command in a sandboxed namespace + cgroup
+#
+# Architecture:
+#   tool-sandbox/pool/       — persistent shared cgroup (16G, 6 cores, 512 PIDs)
+#   tool-sandbox/pool/ts-xxx — per-invocation sub-cgroup (auto-cleaned)
+#
+# Display support:
+#   - X11: auto-detected (DISPLAY + /tmp/.X11-unix), binds sockets + .Xauthority
+#   - Wayland: auto-detected (WAYLAND_DISPLAY + socket), binds socket
+#   - PulseAudio: auto-detected (XDG_RUNTIME_DIR/pulse/native), binds socket
+#   - GPU (/dev/dri): opt-in via --gpu
+#   - D-Bus: opt-in via --dbus
+#
+# Prerequisite: run `tool-sandbox-init` once (creates cgroup hierarchy + pool).
+#
+# Usage:
+#   tool-sandbox [options] -- command [args...]
+#
+# Options:
+#   --mem=VAL       Per-call memory limit (e.g. 4G, 512M; default: none, uses pool limits)
+#   --mem-high=VAL  Memory.high limit (soft throttle)
+#   --pids=N        Per-call max PIDs (default: none, uses pool limits)
+#   --cpu=QUOTA     Per-call CPU quota: "4" (cores), "250%" or raw "<quota> <period>"
+#                   in microseconds ("200000 100000" = 2 cores). Default: pool value.
+#   --cwd=DIR       Working directory (default: current)
+#   --name=NAME     Cgroup sub-name (auto: ts-<pid>-<random>)
+#   --no-net        Isolate network namespace (default: network enabled)
+#   --x11           Force X11 forwarding (default: auto if DISPLAY + socket exist)
+#   --no-x11        Disable X11 forwarding
+#   --wayland       Force Wayland forwarding (default: auto if WAYLAND_DISPLAY + socket)
+#   --no-wayland    Disable Wayland forwarding
+#   --audio         Enable PulseAudio forwarding (default: auto if socket exists)
+#   --no-audio      Disable PulseAudio forwarding
+#   --gpu           Bind /dev/dri (GPU acceleration; default: off)
+#   --dbus          Bind session D-Bus socket (default: off)
+#   --rw=PATH       Mount a path read-write (can be repeated)
+#   --ro=PATH       Mount a path read-only (can be repeated)
+#   --env=K=V       Set environment variable (can be repeated)
+#   --tmpfs=PATH    Mount tmpfs at PATH (default: /tmp, /var/tmp)
+#   --clean-env     Start with a clean environment (default: pass through selected vars)
+#   --no-default-ro  Don't mount default read-only paths
+#   --no-pool       Don't use shared pool (use per-call cgroup directly)
+#
+set -euo pipefail
+
+# --- Default PATH for NixOS ---
+DEFAULT_PATH="/home/sss/bin:/run/current-system/sw/bin:/run/wrappers/bin:/home/sss/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/nix/profile/bin:/bin:/usr/bin"
+export PATH="${PATH:-$DEFAULT_PATH}:$DEFAULT_PATH"
+
+# --- Constants ---
+CGROUP_BASE="/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox"
+CGROUP_POOL="${CGROUP_BASE}/pool"
+
+# Find bwrap
+BWRAP=""
+for try in "$(command -v bwrap 2>/dev/null || true)" \
+           "/home/sss/.nix-profile/bin/bwrap" \
+           "/run/current-system/sw/bin/bwrap"; do
+  if [[ -n "$try" ]] && [[ -x "$try" ]]; then
+    BWRAP="$try"
+    break
+  fi
+done
+if [[ -z "$BWRAP" ]]; then
+  echo "FATAL: bwrap not found. Install it: nix shell nixpkgs#bubblewrap" >&2
+  exit 1
+fi
+
+# --- Auto-detect display environment ---
+# X11
+HAS_X11=0
+if [[ -n "${DISPLAY:-}" ]] && [[ -d "/tmp/.X11-unix" ]]; then
+  HAS_X11=1
+fi
+
+# Wayland
+HAS_WAYLAND=0
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  WAYLAND_SOCKET="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}"
+  if [[ -S "$WAYLAND_SOCKET" ]] || [[ -S "${XDG_RUNTIME_DIR}/wayland-0" ]]; then
+    HAS_WAYLAND=1
+  fi
+fi
+
+# PulseAudio
+HAS_PULSE=0
+PULSE_SOCKET=""
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]] && [[ -S "${XDG_RUNTIME_DIR}/pulse/native" ]]; then
+  HAS_PULSE=1
+  PULSE_SOCKET="${XDG_RUNTIME_DIR}/pulse/native"
+elif [[ -n "${PULSE_SERVER:-}" ]]; then
+  # PULSE_SERVER might point to a specific socket
+  if [[ "$PULSE_SERVER" == /* ]] && [[ -S "$PULSE_SERVER" ]]; then
+    HAS_PULSE=1
+    PULSE_SOCKET="$PULSE_SERVER"
+  fi
+fi
+
+# --- Parse options ---
+declare -a RW_MOUNTS=()
+declare -a RO_MOUNTS=()
+declare -a ENV_VARS=()
+declare -a TMPFS_MOUNTS=()
+MEM=""
+MEM_HIGH=""
+PIDS=""
+CPU=""
+CWD=""
+NAME=""
+NO_NET=""
+CLEAN_ENV=""
+NO_DEFAULT_RO=""
+NO_POOL=""
+FORCE_X11=""
+FORCE_NO_X11=""
+FORCE_WAYLAND=""
+FORCE_NO_WAYLAND=""
+FORCE_AUDIO=""
+FORCE_NO_AUDIO=""
+FORCE_GPU=""
+FORCE_DBUS=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mem=*)        MEM="${1#*=}"; shift ;;
+    --mem-high=*)   MEM_HIGH="${1#*=}"; shift ;;
+    --pids=*)       PIDS="${1#*=}"; shift ;;
+    --cpu=*)        CPU="${1#*=}"; shift ;;
+    --cwd=*)        CWD="${1#*=}"; shift ;;
+    --name=*)       NAME="${1#*=}"; shift ;;
+    --no-net)       NO_NET="1"; shift ;;
+    --x11)          FORCE_X11="1"; shift ;;
+    --no-x11)       FORCE_NO_X11="1"; shift ;;
+    --wayland)      FORCE_WAYLAND="1"; shift ;;
+    --no-wayland)   FORCE_NO_WAYLAND="1"; shift ;;
+    --audio)        FORCE_AUDIO="1"; shift ;;
+    --no-audio)     FORCE_NO_AUDIO="1"; shift ;;
+    --gpu)          FORCE_GPU="1"; shift ;;
+    --dbus)         FORCE_DBUS="1"; shift ;;
+    --rw=*)         RW_MOUNTS+=("${1#*=}"); shift ;;
+    --ro=*)         RO_MOUNTS+=("${1#*=}"); shift ;;
+    --env=*)        ENV_VARS+=("${1#*=}"); shift ;;
+    --tmpfs=*)      TMPFS_MOUNTS+=("${1#*=}"); shift ;;
+    --clean-env)    CLEAN_ENV="1"; shift ;;
+    --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
+    --no-pool)      NO_POOL="1"; shift ;;
+    --)             shift; break ;;
+    -h|--help)
+      echo "Usage: tool-sandbox [options] -- command [args...]"
+      echo "See source for all options."
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -eq 0 ]]; then
+  echo "FATAL: no command specified" >&2
+  exit 1
+fi
+COMMAND=("$@")
+
+# --- Determine display forwarding ---
+X11_ENABLED=0
+WAYLAND_ENABLED=0
+AUDIO_ENABLED=0
+
+if [[ "$FORCE_NO_X11" == "1" ]]; then
+  X11_ENABLED=0
+elif [[ "$FORCE_X11" == "1" ]] || [[ "$HAS_X11" == "1" ]]; then
+  X11_ENABLED=1
+fi
+
+if [[ "$FORCE_NO_WAYLAND" == "1" ]]; then
+  WAYLAND_ENABLED=0
+elif [[ "$FORCE_WAYLAND" == "1" ]] || [[ "$HAS_WAYLAND" == "1" ]]; then
+  WAYLAND_ENABLED=1
+fi
+
+if [[ "$FORCE_NO_AUDIO" == "1" ]]; then
+  AUDIO_ENABLED=0
+elif [[ "$FORCE_AUDIO" == "1" ]] || [[ "$HAS_PULSE" == "1" ]]; then
+  AUDIO_ENABLED=1
+fi
+
+# --- Setup cgroup ---
+if [[ -z "$NO_POOL" ]]; then
+  PARENT_CG="$CGROUP_POOL"
+  if [[ ! -d "$PARENT_CG" ]]; then
+    mkdir -p "$PARENT_CG"
+  fi
+else
+  PARENT_CG="$CGROUP_BASE"
+  if [[ ! -d "$PARENT_CG" ]]; then
+    mkdir -p "$PARENT_CG"
+    for ctrl in cpuset cpu io memory pids; do
+      echo "+$ctrl" > "$PARENT_CG/cgroup.subtree_control" 2>/dev/null || true
+    done
+  fi
+fi
+
+# --- Ancestor hygiene ---
+# The effective limit of a cgroup is min() over its whole ancestor chain.
+# A stray limit on an ancestor (e.g. a leftover cpu.max on the base node)
+# silently caps EVERY sandbox and cannot be overridden from the leaf. Detect
+# and repair it for our own nodes; only warn about caps above our subtree.
+ancestor_cores() { # cpu.max of $1 expressed in cores; empty when "max"
+  local q p
+  q="$(awk '{print $1}' "$1/cpu.max" 2>/dev/null || echo max)"
+  p="$(awk '{print $2}' "$1/cpu.max" 2>/dev/null || echo 100000)"
+  [[ "$q" == max ]] && { echo ""; return; }
+  awk -v q="$q" -v p="$p" 'BEGIN{printf "%.2f", q/p}'
+}
+
+repair_ancestors() {
+  local n f cur want eff
+  for n in "$CGROUP_BASE"; do
+    [[ -d "$n" ]] || continue
+    for f in cpu.max memory.max memory.high pids.max; do
+      [[ -f "$n/$f" ]] || continue
+      cur="$(cat "$n/$f" 2>/dev/null || echo max)"
+      [[ "$cur" == "max" || "$cur" == "max "* ]] && continue
+      if [[ "$n" == "$CGROUP_POOL" ]]; then
+        echo "tool-sandbox: NOTE pool carries its intended limit $f='$cur'" >&2
+        continue
+      fi
+      echo max > "$n/$f" 2>/dev/null \
+        && echo "tool-sandbox: repaired stray ancestor limit $n/$f ('$cur' -> max)" >&2 \
+        || echo "tool-sandbox: WARN could not clear $n/$f (was '$cur')" >&2
+    done
+  done
+  # Caps above our own subtree are somebody else's business — report only.
+  eff="$(ancestor_cores "$(dirname "$(dirname "$CGROUP_BASE")")")"
+  [[ -n "$eff" ]] && echo "tool-sandbox: WARN user session is capped at $eff cores by an ancestor cgroup" >&2
+  return 0
+}
+[[ "${TOOL_SANDBOX_NO_ANCESTOR_REPAIR:-}" == "1" ]] || repair_ancestors
+
+# Normalise --cpu: "4" | "250%" | "<quota> <period>" (microseconds)
+if [[ -n "$CPU" ]]; then
+  if [[ "$CPU" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    CPU="$(awk -v c="$CPU" 'BEGIN{printf "%d 100000", c*100000}')"
+  elif [[ "$CPU" =~ ^[0-9]+%$ ]]; then
+    CPU="$(( ${CPU%\%} * 1000 )) 100000"
+  fi
+fi
+
+NAME="${NAME:-ts-$$-$RANDOM}"
+CGROUP_INVOCATION="${PARENT_CG}/${NAME}"
+mkdir -p "$CGROUP_INVOCATION"
+
+# Per-call limits
+# If an option is not specified, inherit (copy) the value from the parent
+# pool cgroup so that the leaf is not accidentally constrained by a
+# non-ancestor cgroup (e.g. the systemd scope of the wrapping service).
+if [[ -n "$MEM" ]]; then
+  case "$MEM" in
+    *[kK]) MEM_BYTES=$(( ${MEM%[kK]} * 1024 )) ;;
+    *[mM]) MEM_BYTES=$(( ${MEM%[mM]} * 1024 * 1024 )) ;;
+    *[gG]) MEM_BYTES=$(( ${MEM%[gG]} * 1024 * 1024 * 1024 )) ;;
+    *)     MEM_BYTES="$MEM" ;;
+  esac
+  echo "$MEM_BYTES" > "$CGROUP_INVOCATION/memory.max" 2>/dev/null || true
+else
+  # Inherit pool value explicitly — protects against changes in ancestors
+  POOL_MEM="$(cat "$PARENT_CG/memory.max" 2>/dev/null || echo max)"
+  echo "$POOL_MEM" > "$CGROUP_INVOCATION/memory.max" 2>/dev/null || true
+fi
+
+if [[ -n "$MEM_HIGH" ]]; then
+  case "$MEM_HIGH" in
+    *[kK]) MH_BYTES=$(( ${MEM_HIGH%[kK]} * 1024 )) ;;
+    *[mM]) MH_BYTES=$(( ${MEM_HIGH%[mM]} * 1024 * 1024 )) ;;
+    *[gG]) MH_BYTES=$(( ${MEM_HIGH%[gG]} * 1024 * 1024 * 1024 )) ;;
+    *)     MH_BYTES="$MEM_HIGH" ;;
+  esac
+  echo "$MH_BYTES" > "$CGROUP_INVOCATION/memory.high" 2>/dev/null || true
+fi
+
+if [[ -n "$PIDS" ]]; then
+  echo "$PIDS" > "$CGROUP_INVOCATION/pids.max" 2>/dev/null || true
+else
+  POOL_PIDS="$(cat "$PARENT_CG/pids.max" 2>/dev/null || echo max)"
+  echo "$POOL_PIDS" > "$CGROUP_INVOCATION/pids.max" 2>/dev/null || true
+fi
+
+if [[ -n "$CPU" ]]; then
+  echo "$CPU" > "$CGROUP_INVOCATION/cpu.max" 2>/dev/null || true
+else
+  POOL_CPU="$(cat "$PARENT_CG/cpu.max" 2>/dev/null || echo max)"
+  echo "$POOL_CPU" > "$CGROUP_INVOCATION/cpu.max" 2>/dev/null || true
+fi
+
+# Run the sandboxed command in a SUBSHELL that moves itself to the
+# per-call cgroup before exec'ing bwrap. The tool-sandbox shell
+# (parent) stays in the pool cgroup, so it can safely clean up
+# the per-call cgroup after the child exits.
+
+# Cleanup handler — removes the per-call cgroup.
+# NOTE: the tool-sandbox shell is NOT in the per-call cgroup
+# (the sandboxed command runs in a forked child that is), so rmdir
+# should succeed directly after the child exits.
+cleanup() {
+  if [[ -d "$CGROUP_INVOCATION" ]]; then
+    # Kill any remaining processes (should be none if child exited cleanly)
+    if [[ -s "$CGROUP_INVOCATION/cgroup.procs" ]]; then
+      local procs
+      procs=$(cat "$CGROUP_INVOCATION/cgroup.procs" 2>/dev/null || true)
+      for pid in $procs; do
+        [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
+      done
+      sleep 0.2 2>/dev/null || true
+    fi
+    # Retry removal
+    local retry=0
+    while [[ $retry -lt 5 ]]; do
+      rmdir "$CGROUP_INVOCATION" 2>/dev/null && break
+      sleep 0.1 2>/dev/null || true
+      retry=$((retry + 1))
+    done
+  fi
+}
+trap cleanup EXIT
+trap cleanup INT TERM QUIT
+
+# --- Build bwrap arguments ---
+declare -a BWRAP_ARGS=()
+
+# Namespace isolation
+BWRAP_ARGS+=(--unshare-pid --unshare-ipc --unshare-uts)
+BWRAP_ARGS+=(--unshare-cgroup-try)
+
+# Network (enabled by default; --no-net to isolate)
+if [[ -n "$NO_NET" ]]; then
+  BWRAP_ARGS+=(--unshare-net)
+fi
+
+# New proc
+BWRAP_ARGS+=(--proc /proc)
+
+# Minimal dev
+BWRAP_ARGS+=(--dev /dev)
+
+# --- Default writable work directories (must precede binds on top of them) ---
+BWRAP_ARGS+=(--tmpfs /tmp --tmpfs /var/tmp)
+
+# Additional tmpfs
+for m in "${TMPFS_MOUNTS[@]}"; do
+  BWRAP_ARGS+=(--tmpfs "$m")
+done
+
+# --- Display: X11 (binds on top of /tmp tmpfs) ---
+if [[ "$X11_ENABLED" == "1" ]]; then
+  if [[ -d "/tmp/.X11-unix" ]]; then
+    BWRAP_ARGS+=(--ro-bind /tmp/.X11-unix /tmp/.X11-unix)
+  fi
+  XAUTH_PATH="${XAUTHORITY:-${HOME:-/tmp}/.Xauthority}"
+  if [[ -f "$XAUTH_PATH" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$XAUTH_PATH" "$XAUTH_PATH")
+  fi
+  if [[ -n "${DISPLAY:-}" ]]; then
+    BWRAP_ARGS+=(--setenv DISPLAY "$DISPLAY")
+  fi
+  if [[ -n "${XAUTHORITY:-}" ]]; then
+    BWRAP_ARGS+=(--setenv XAUTHORITY "$XAUTHORITY")
+  fi
+fi
+
+# --- Display: Wayland ---
+if [[ "$WAYLAND_ENABLED" == "1" ]]; then
+  WL_SOCKET="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
+  if [[ -S "$WL_SOCKET" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$WL_SOCKET" "$WL_SOCKET")
+  fi
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]] && [[ "${WAYLAND_DISPLAY}" != "wayland-0" ]] && [[ -S "${XDG_RUNTIME_DIR}/wayland-0" ]]; then
+    BWRAP_ARGS+=(--ro-bind "${XDG_RUNTIME_DIR}/wayland-0" "${XDG_RUNTIME_DIR}/wayland-0")
+  fi
+  if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    BWRAP_ARGS+=(--setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY")
+  fi
+  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    BWRAP_ARGS+=(--setenv XDG_RUNTIME_DIR "$XDG_RUNTIME_DIR")
+  fi
+  if [[ -n "${XAUTHORITY:-}" ]]; then
+    BWRAP_ARGS+=(--setenv XAUTHORITY "$XAUTHORITY")
+  fi
+fi
+
+# --- Audio: PulseAudio ---
+if [[ "$AUDIO_ENABLED" == "1" ]] && [[ -n "$PULSE_SOCKET" ]]; then
+  PULSE_DIR="$(dirname "$PULSE_SOCKET")"
+  if [[ -d "$PULSE_DIR" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$PULSE_DIR" "$PULSE_DIR")
+  fi
+  if [[ -n "${PULSE_SERVER:-}" ]]; then
+    BWRAP_ARGS+=(--setenv PULSE_SERVER "$PULSE_SERVER")
+  fi
+fi
+
+# --- GPU (/dev/dri) — opt-in ---
+if [[ "$FORCE_GPU" == "1" ]] && [[ -d "/dev/dri" ]]; then
+  BWRAP_ARGS+=(--ro-bind /dev/dri /dev/dri)
+fi
+
+# --- D-Bus — opt-in ---
+if [[ "$FORCE_DBUS" == "1" ]] && [[ -n "${XDG_RUNTIME_DIR:-}" ]] && [[ -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+  BWRAP_ARGS+=(--ro-bind "${XDG_RUNTIME_DIR}/bus" "${XDG_RUNTIME_DIR}/bus")
+fi
+
+# --- Default read-only system paths ---
+if [[ -z "$NO_DEFAULT_RO" ]]; then
+  for p in /nix /run/current-system /run/wrappers /bin /usr /etc; do
+    if [[ -d "$p" ]] || [[ -L "$p" ]]; then
+      BWRAP_ARGS+=(--ro-bind "$p" "$p")
+    fi
+  done
+  # User's nix profile: bind resolved path TO the expected symlink location,
+  # so tools like xdpyinfo are accessible via the PATH that includes ~/.nix-profile/bin.
+  USER_PROFILE_RESOLVED="$(readlink -f "${HOME}/.nix-profile" 2>/dev/null || true)"
+  if [[ -z "$USER_PROFILE_RESOLVED" ]]; then
+    USER_PROFILE_RESOLVED="$(readlink -f "/nix/var/nix/profiles/per-user/${USER}/profile" 2>/dev/null || true)"
+  fi
+  if [[ -n "$USER_PROFILE_RESOLVED" ]] && [[ -d "$USER_PROFILE_RESOLVED" ]] && [[ -d "${HOME}" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$USER_PROFILE_RESOLVED" "${HOME}/.nix-profile")
+  fi
+  # Also bind generic default profile — resolve symlink, bind to resolved path
+  DEFAULT_PROFILE_RESOLVED="$(readlink -f "/nix/var/nix/profiles/default" 2>/dev/null || true)"
+  if [[ -n "$DEFAULT_PROFILE_RESOLVED" ]] && [[ -d "$DEFAULT_PROFILE_RESOLVED" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$DEFAULT_PROFILE_RESOLVED" "$DEFAULT_PROFILE_RESOLVED")
+  fi
+fi
+
+# User RO binds
+for p in "${RO_MOUNTS[@]}"; do
+  BWRAP_ARGS+=(--ro-bind "$p" "$p")
+done
+
+# User RW binds
+for p in "${RW_MOUNTS[@]}"; do
+  BWRAP_ARGS+=(--bind "$p" "$p")
+done
+
+# Working directory
+CWD="${CWD:-$PWD}"
+if [[ -d "$CWD" ]]; then
+  BWRAP_ARGS+=(--bind "$CWD" "$CWD")
+fi
+BWRAP_ARGS+=(--chdir "$CWD")
+
+# Environment
+if [[ -n "$CLEAN_ENV" ]]; then
+  BWRAP_ARGS+=(--clearenv)
+fi
+
+# Pass through essential env vars (always)
+for var in PATH HOME USER LOGNAME SHELL TERM LANG LC_ALL NIX_PATH NIX_SSL_CERT_FILE OPENCODE_TERMINAL; do
+  if [[ -n "${!var+x}" ]]; then
+    BWRAP_ARGS+=(--setenv "$var" "${!var}")
+  fi
+done
+
+# Make the CPU budget visible inside the sandbox.  /sys/fs/cgroup is not
+# visible there, so nproc()/OpenMP/ninja would otherwise assume all host CPUs
+# and oversubscribe (e.g. -j32 against a 6-core quota).  coreutils nproc
+# honours OMP_NUM_THREADS, so -j$(nproc), ninja defaults and OpenMP all end
+# up following the cgroup quota.  Opt out: SANDBOX_SHELL_NO_CPU_ENV=1.
+if [[ -z "${SANDBOX_SHELL_NO_CPU_ENV:-}" ]]; then
+  _cpu_line="$(cat "$CGROUP_INVOCATION/cpu.max" 2>/dev/null || echo 'max 100000')"
+  _cores=""
+  if [[ "${_cpu_line%% *}" != max ]]; then
+    _cores="$(awk -v q="${_cpu_line%% *}" -v p="${_cpu_line##* }" \
+      'BEGIN{c=q/p; if (c<1) c=1; printf "%d", c+0.5}')"
+  fi
+  [[ -n "$_cores" ]] && BWRAP_ARGS+=(--setenv OMP_NUM_THREADS "$_cores")
+  unset _cpu_line _cores
+fi
+
+# Additional user env vars (these win over the computed defaults above)
+for kv in "${ENV_VARS[@]}"; do
+  BWRAP_ARGS+=(--setenv "${kv%%=*}" "${kv#*=}")
+done
+
+BWRAP_ARGS+=(--die-with-parent)
+
+# --- Execute ---
+# Strategy: launch bwrap in background, write its PID to the per-call cgroup,
+# then wait. This keeps the tool-sandbox shell OUT of the per-call cgroup,
+# so OOM kills inside the sandbox don't affect the orchestrator.
+# Fork a subshell that moves itself to the per-call cgroup and exec's bwrap.
+# Using BASHPID (subshell's own PID, different from $$) to write to cgroup.procs.
+# The subshell is synchronous (no &), so its exit status is directly available.
+(
+  echo "$BASHPID" > "$CGROUP_INVOCATION/cgroup.procs" 2>/dev/null || true
+  exec "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"
+)
+status=$?
+exit $status

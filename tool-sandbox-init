@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# tool-sandbox-init — one-time setup of the tool-sandbox cgroup hierarchy
+#
+# Creates:
+#   tool-sandbox/        — base cgroup, pure delegation node, NO limits
+#   tool-sandbox/pool/   — persistent shared pool for all tool calls
+#                          memory.max=16G, cpu.max=6 cores, pids.max=4096
+#
+# Tunables (env): POOL_MEM_BYTES, POOL_CORES, POOL_PIDS
+#
+# Run once after system boot (or via tool-sandbox-init.service).
+# Safe to run multiple times (idempotent).
+set -euo pipefail
+
+CGROUP_BASE="/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox"
+CGROUP_POOL="${CGROUP_BASE}/pool"
+
+POOL_MEM_BYTES="${POOL_MEM_BYTES:-17179869184}"   # 16 GiB
+POOL_CORES="${POOL_CORES:-6}"
+POOL_PIDS="${POOL_PIDS:-4096}"
+
+# --- Base cgroup ---
+if [[ ! -d "$CGROUP_BASE" ]]; then
+  mkdir -p "$CGROUP_BASE"
+  echo "Created $CGROUP_BASE"
+fi
+
+# Enable all controllers for sub-cgroups
+for ctrl in cpuset cpu io memory pids; do
+  if ! grep -q "$ctrl" "$CGROUP_BASE/cgroup.subtree_control" 2>/dev/null; then
+    echo "+$ctrl" > "$CGROUP_BASE/cgroup.subtree_control" 2>/dev/null && echo "  Enabled $ctrl in base" || echo "  FAIL: $ctrl"
+  fi
+done
+
+# The base node must NEVER carry resource limits: the effective limit of any
+# cgroup is min() over its ancestor chain, so a stray value here silently
+# throttles every sandbox forever (an accidental "cpu.max=20000 100000" here
+# once capped all tool calls at 0.2 of a single core). Always reset it.
+for f in cpu.max memory.max memory.high memory.low pids.max cpuset.cpus cpuset.mems; do
+  [[ -f "$CGROUP_BASE/$f" ]] || continue
+  cur="$(cat "$CGROUP_BASE/$f" 2>/dev/null || true)"
+  case "$f" in
+    cpuset.cpus) want="$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || echo max)" ;;
+    cpuset.mems) want="$(cat /sys/fs/cgroup/cpuset.mems.effective 2>/dev/null || echo max)" ;;
+    *)           want="max" ;;
+  esac
+  [[ "$cur" == "$want" || "$cur" == "$want "* ]] && continue
+  echo "$want" > "$CGROUP_BASE/$f" 2>/dev/null \
+    && echo "  Cleared stray base limit $f: '$cur' -> '$want'" \
+    || echo "  FAIL clearing base $f (was '$cur')"
+done
+
+# --- Shared pool cgroup ---
+if [[ ! -d "$CGROUP_POOL" ]]; then
+  mkdir -p "$CGROUP_POOL"
+  echo "Created $CGROUP_POOL"
+fi
+
+# Pool resource limits.
+# NOTE on cpu.max: the file is "<quota> <period>" in MICROSECONDS, so
+# N cores = N*100000 per 100000us period. "60000 100000" is 0.6 cores,
+# NOT 6 — this is the classic off-by-10x mistake.
+echo "$POOL_MEM_BYTES" > "$CGROUP_POOL/memory.max" 2>/dev/null \
+  && echo "  memory.max=$POOL_MEM_BYTES" || echo "  FAIL memory.max"
+echo "$(( POOL_CORES * 100000 )) 100000" > "$CGROUP_POOL/cpu.max" 2>/dev/null \
+  && echo "  cpu.max=$(( POOL_CORES * 100000 )) 100000 = ${POOL_CORES} cores" || echo "  FAIL cpu.max"
+echo "$POOL_PIDS" > "$CGROUP_POOL/pids.max" 2>/dev/null \
+  && echo "  pids.max=$POOL_PIDS" || echo "  FAIL pids.max"
+
+# Enable controllers in pool for per-call sub-cgroups
+for ctrl in cpuset cpu io memory pids; do
+  if ! grep -q "$ctrl" "$CGROUP_POOL/cgroup.subtree_control" 2>/dev/null; then
+    echo "+$ctrl" > "$CGROUP_POOL/cgroup.subtree_control" 2>/dev/null && echo "  Enabled $ctrl in pool" || echo "  FAIL $ctrl in pool"
+  fi
+done
+
+echo ""
+echo "=== tool-sandbox cgroup hierarchy ==="
+echo "Base controllers: $(cat $CGROUP_BASE/cgroup.subtree_control)"
+echo "Base limits:      cpu=$(cat $CGROUP_BASE/cpu.max) mem=$(cat $CGROUP_BASE/memory.max) pids=$(cat $CGROUP_BASE/pids.max)"
+echo "Pool limits:      memory=$(cat $CGROUP_POOL/memory.max), cpu=$(cat $CGROUP_POOL/cpu.max), pids=$(cat $CGROUP_POOL/pids.max)"
+echo "Pool controllers: $(cat $CGROUP_POOL/cgroup.subtree_control)"
