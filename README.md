@@ -547,3 +547,8 @@ in *Incident: compilers use 20% of one core*.
 ## Author
 
 Created for LLM tool-call isolation on NixOS.
+
+**Everything in this repository — this README, the shell scripts, `ts-exec.rs`,
+tests and the reference patch copies — was generated entirely by Qwen and
+DeepSeek models** (via the author's agent harness); no line was written by
+hand.
