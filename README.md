@@ -1,5 +1,7 @@
 # tool-sandbox — Two-tier sandbox for LLM tool call isolation
 
+**English** · [Русский](README.ru.md) · [中文](README.zh.md)
+
 ## Overview
 
 `tool-sandbox` is a lightweight sandbox system that isolates LLM tool-calling
@@ -79,7 +81,7 @@ Two corollaries to remember:
 | `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Launch agents with sandbox + session (systemd scope, `SHELL=sandbox-shell`) |
 | `LICENSE` | GPL-3.0-or-later (full text) |
 | `patches/qwen-code/`, `patches/dsh/` | Reference copies of downstream agent patches (see *Downstream patches*) |
-| `README.md` | This file |
+| `README.md` / `README.ru.md` / `README.zh.md` | This file and its translations |
 
 ## Deploy
 

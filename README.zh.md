@@ -1,0 +1,442 @@
+# tool-sandbox — 用于隔离 LLM 工具调用的两级沙箱
+
+[English](README.md) · [Русский](README.ru.md) · **中文**
+
+## 概述
+
+`tool-sandbox` 是一套轻量级沙箱系统，把执行 LLM 工具调用的进程（由 opencode、
+qwen-code、deepseek-harness 等 AI 编码代理派生的 shell 命令）隔离到各自独立的
+cgroup + 命名空间环境中。
+
+每次工具调用都运行在一个 **bubblewrap** 容器内，具备 PID、IPC、UTS 以及（可选）
+网络命名空间隔离，并挂在属于自己的 **cgroup v2 叶子节点**上，带有明确的资源
+上限，退出时自动清理。可选的**每会话共享 PID 命名空间**（`ts-exec`）让开发
+服务器和 watcher 能够跨多次工具调用存活，同时保留逐次调用的隔离性。
+
+## 架构：两级资源模型
+
+```
+LLM wrapper (opencode / qwen / dsh)
+  └─ systemd-run --scope -p MemoryMax=2G -p CPUQuota=200%
+       ├─ daemon process (HTTP + LLM API calls only)
+       ├─ ACP workspace bridge (if applicable)
+       └─ spawns tool call → sandbox-shell → tool-sandbox
+                                         │
+                                         ▼
+                                bwrap + leaf cgroup (ts-xxxxx)
+                                under pool/ ← 16 GB, 6 cores, 4096 PIDs
+```
+
+**第 1 级 —— wrapper 的上限**（systemd scope，按服务）：守护进程本身只获得很低的
+限额（例如 2 GB 内存、2 核）。这些限额**绝不应该**作用到工具调用上。
+
+**第 2 级 —— 工具调用池**（持久 cgroup，所有 wrapper 共享）：`pool/` 承载真正的
+预算（默认 16 GB / 6 核 / 4096 进程）。每次工具调用在 `pool/` 下获得自己的
+**叶子 cgroup**，其限额从池中复制（或被覆盖），并在退出时被删除。
+
+### cgroup v2 的约束（为什么 `pool/` 是 `app.slice/` 的兄弟节点）
+
+在 cgroup v2 中，进程的有效限额是整条祖先链上的**最小值**——子节点只能收紧
+限额，永远不能放大（已用 `stress-ng` 实验验证：`memory.max=1G` 父节点内的
+`memory.max=4G` 子节点会在 1G 处被*父节点* OOM 杀掉）。因此：
+
+```
+user@1000.service                    (no limit)
+├── app.slice/
+│   └── run-PID.scope               (2G)  ← daemon only
+│
+└── tool-sandbox/                    (no limit — MUST stay unlimited)
+    └── pool/                        (16G, 6 cores) ← all tool calls
+        └── ts-xxxxx/                (copied from pool) ← one tool call
+```
+
+`tool-sandbox/` 是 `app.slice/` 的**兄弟节点**。当调用的子 shell 把自己的
+`$BASHPID` 写入 `ts-xxxxx/cgroup.procs` 时，该进程就彻底离开了 systemd scope，
+wrapper 的 2G 不再约束它。
+
+两个必须记住的推论：
+
+1. **`pool/` 的任何祖先上的限额都会悄无声息地压制每一次工具调用**——基础节点
+   必须保持无限制（工具会自我修复这一点，见*常见问题*）。
+2. **`cpu.max` 的格式是 `"<quota> <period>"`，单位为微秒**：`N` 核 =
+   `N*100000 100000`。`60000 100000` 是 **0.6 核**，不是 6 核。
+
+## 文件
+
+| 文件 | 用途 |
+|---|---|
+| `tool-sandbox` | 核心脚本：为每次调用创建叶子 cgroup，修复祖先上的异常限额，构造 bwrap 参数，执行沙箱内命令 |
+| `tool-sandbox-init` | 一次性初始化：创建层级结构，设置池限额，清除基础节点限额，启用控制器（`--cgroup-base` 打印解析出的路径） |
+| `tool-sandbox-init.service` | 开机运行 `tool-sandbox-init` 的 systemd user unit |
+| `sandbox-shell` | shell 包装器，把 `SHELL` 环境变量转换为对 `tool-sandbox` 的调用 |
+| `ts-exec.rs` | 单文件、零依赖的 Rust 守护进程：每会话共享 PID 命名空间。构建：`bash build.sh`（nix dev shell，纯 `rustc`，静态链接） |
+| `build.sh` / `ts-exec-dev.nix` | 构建 ts-exec（`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`；静态、可移植二进制） |
+| `flake.nix` / `ts-exec-pkg.nix` | 安装 ts-exec：`nix profile add .#ts-exec`、`nix develop`，以及供 NixOS 使用的 overlay（`overlays.default`，仅 `x86_64-linux`） |
+| `tests/` | `cgroup-base-test.sh`、`config-test.sh`、`session-e2e.sh`、`ts-exec-smoke.sh` |
+| `start-opencode-web.sh`、`start-qwen.sh`、`start-dsh-web.sh` | 以沙箱 + 会话方式启动代理（systemd scope，`SHELL=sandbox-shell`） |
+| `LICENSE` | GPL-3.0-or-later（完整文本） |
+| `patches/qwen-code/`、`patches/dsh/` | 下游代理补丁的参考副本（见*下游补丁*） |
+| `README.md` / `README.ru.md` / `README.zh.md` | 本文件及其译文 |
+
+## 部署
+
+前置条件：具备 **cgroup v2** 的 Linux、**bubblewrap**、**systemd --user**
+（`loginctl enable-linger $USER`）。cgroup 子树由运行脚本者的 uid 解析得到
+（`user.slice/user-UID.slice/user@UID.service`），因此没有硬编码任何 UID：同一份
+脚本对任何用户都可用，无论运行在 user unit 还是 scope 中。
+`tool-sandbox --cgroup-base` 会打印解析出的路径；`CGROUP_BASE=…`（或配置中的
+`cgroup_base = …`）可以覆盖它。
+
+```bash
+# 1. 安装脚本（必须位于可执行的 filesystem 上）
+install -m755 tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
+
+# 2. 启动池（并在每次开机时启动）
+mkdir -p ~/.config/systemd/user
+install -m644 tool-sandbox-init.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now tool-sandbox-init.service
+
+# 3. 在沙箱中运行代理
+SHELL=~/bin/sandbox-shell ~/bin/start-qwen.sh serve
+```
+
+`ts-exec` 也可以来自 flake 而不必用 `build.sh`——包装器按
+`$TS_EXEC` → 脚本同目录 → `$PATH` 的顺序解析它，所以只安装二进制就够了：
+
+```bash
+nix build .#ts-exec && ./result/bin/ts-exec   # 检查二进制
+nix profile add .#ts-exec                     # 或者：/path/to/repo#ts-exec
+nix develop                                   # 构建 shell（等价于 -f ts-exec-dev.nix）
+```
+
+在 NixOS 主机上优先使用 overlay：它用系统自身的 nixpkgs 构建 `ts-exec`
+（派生就是普通的 `final.callPackage ./ts-exec-pkg.nix { }`），因此系统旁边不会
+多出第二份 rustc/gcc：
+
+```nix
+# flake inputs
+inputs.tool-sandbox.url = "github:sss123next/llm-tool-calling-sandbox";
+
+# module
+{ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.tool-sandbox.overlays.default ];
+  environment.systemPackages = [ pkgs.ts-exec ];   # 或者 users.users.u.packages
+}
+```
+
+`nixpkgs` input 就是 `flake:nixpkgs`——即你的 registry 指向何处就用何处，与
+`ts-exec-dev.nix` 里的 `import <nixpkgs> { }` 是同一约定；`flake.lock` 是有意
+不提交的：lock 会把项目钉死在一台机器的镜像上，并在系统工具链旁边重建整整一套。
+如需显式指定，请用 `--override-input nixpkgs <ref>`。该包仅支持
+`x86_64-linux`，因为 `ts-exec.rs` 中的 FFI（包括 syscall 编号）都是手写声明的。
+
+验证（池位于*当前* uid 的 systemd 委派位置——`--cgroup-base` 打印的正是脚本
+自己解析出的结果）：
+
+```bash
+cg=$(bash ~/bin/tool-sandbox --cgroup-base)   # /sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/tool-sandbox
+cat "$cg/pool/memory.max"   # 17179869184
+cat "$cg/cpu.max"           # max 100000  （基础节点保持无限制）
+```
+
+`start-*.sh` 脚本是很薄的 `systemd-run --scope` 包装：设置第 1 级限额、导出
+`SHELL=sandbox-shell`，并为每个实例导出唯一的 `TOOL_SANDBOX_SESSION`
+（见*共享 PID 命名空间的会话*）；请把数值改成符合你的硬件，或者自己写启动器：
+
+```bash
+systemd-run --scope --user \
+  -E SHELL="$HOME/bin/sandbox-shell" \
+  -E TOOL_SANDBOX_SESSION="qwen-$$-$RANDOM" \
+  -p MemoryMax=2G -p CPUQuota=200% -p MemorySwapMax=0 \
+  qwen serve
+```
+
+## 配置
+
+共三层，优先级由高到低：**命令行参数** → **配置文件** → **池默认值**。
+环境变量提供逐次调用的默认值（其行为等同于命令行输入：优先于配置文件）。
+
+### 配置文件
+
+位置，取第一个命中者：
+
+1. `--config=PATH`
+2. `$TOOL_SANDBOX_CONFIG`（*空*值会彻底禁用配置文件）
+3. `${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config`
+
+配置文件在**每次**工具调用时都会重新读取，因此修改在下一次调用即生效，无需
+重启代理。
+
+**语法。** `key = value` 形式的行；键与值周围的空白会被裁剪。注释以 `#` 或 `;`
+开头——整行注释需把它放在第 1 列（允许前置缩进），行内注释前面必须有空格
+（`ro = /opt/data # keep`）。不含 `=` 的行被忽略；未知键会在 stderr 上报告。
+
+**取值展开。** 开头的 `~` 展开为 `$HOME`，随后取值还会经由 shell 进一步展开，
+因此 `$VAR`、`${VAR}` 与 `~user` 都可用。正因为存在这种展开，该文件属于
+**可信输入**——请确保其所有者是你本人，且不属于组/其他人可写。
+
+**键。**
+
+| 键 | 可重复 | 含义 |
+|---|---|---|
+| `mem` | 否 | 逐次调用的 `memory.max`（`2G`、`512M`；也可写字节数） |
+| `mem_high` | 否 | 逐次调用的 `memory.high`（硬上限之前的软限流） |
+| `cpu` | 否 | 逐次调用的 CPU：核数（`2`）、百分比（`150%`）或原始 `"200000 100000"` µs |
+| `pids` | 否 | 逐次调用的最大进程数 |
+| `cgroup_base` | 否 | 使用的 cgroup 子树（默认：按 uid 自动检测） |
+| `shared_tmp` | 否 | `1`（有会话时为默认）在同一会话的多次调用之间共享 `/tmp` 与 `/var/tmp`；`0` = 每次调用一个新的 tmpfs |
+| `ro` | 是 | 沙箱内额外的只读 bind |
+| `rw` | 是 | 沙箱内额外的读写 bind |
+
+**bind 语义（白名单）。**
+
+- 只有**存在**的路径才会被 bind：缺失的 `ro` 条目被静默跳过（配置文件可以列出
+  可选路径）；缺失的 `rw` 条目会在 stderr 上告警（可写路径上的拼写错误值得注意）。
+- 所有用户/cwd 的 bind 都按**父先子后**的顺序发出（最深的路径最后），因此位于
+  读写树*内部*——或位于（可写）工作目录内部——的只读条目确实会保持只读。
+- `ro`/`rw` 不会取代代理自身工作目录的 bind，而是叠加其上。
+
+**示例**（`~/.config/tool-sandbox/config`）：
+
+```ini
+mem  = 2G           # 逐次调用的内存上限（否则：继承池的值）
+cpu  = 2            # 核数，或 "150%"，或原始 "200000 100000"
+pids = 512
+
+ro = $HOME/.config/myapp/knowledge   # 知识目录可见但不可改
+ro = /usr/share/zoneinfo
+rw = $HOME/projects                  # cwd 之外唯一可写的位置
+```
+
+**按代理分档配置。** 让每个启动器指向自己的文件，而不是共用一份：
+
+```bash
+systemd-run --scope --user -E TOOL_SANDBOX_CONFIG=$HOME/.config/tool-sandbox/build ...
+TOOL_SANDBOX_CONFIG= bash tool-sandbox -- true      # 空值：不使用配置
+```
+
+测试：`bash tests/config-test.sh`。
+
+### 环境变量
+
+由 `tool-sandbox` / `tool-sandbox-init` 读取：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `CGROUP_BASE` | 自动检测 | 使用的 cgroup 子树；优先于配置中的 `cgroup_base`。检测顺序：自己在 `user@UID.service` 下的路径 → 真实 uid（命名空间外读 `uid_map`，命名空间内取其**外部** uid，因为那里 `id -u` 为 0）→ `XDG_RUNTIME_DIR` |
+| `TOOL_SANDBOX_PROC` | `/proc` | 从哪里读取 `self/cgroup` 与 `self/uid_map`（用于测试仅主机可用的分支） |
+
+由 `sandbox-shell` 读取（在启动 wrapper 之前设置）：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SANDBOX_SHELL_MEM` | 池的值 | 逐次调用的内存上限（`4G`、`512M`） |
+| `SANDBOX_SHELL_PIDS` | 池的值 | 逐次调用的最大 PID 数 |
+| `SANDBOX_SHELL_CPU` | 池的值 | 逐次调用的 CPU 配额（`4`、`250%`、原始 `"quota period"`） |
+| `SANDBOX_SHELL_NO_CPU_ENV` | 未设置 | `1` = 不再导出 `OMP_NUM_THREADS` |
+| `SANDBOX_SHELL_NO_NET` | 未设置 | `1` = 隔离网络 |
+| `SANDBOX_SHELL_GPU` | 未设置 | `1` = bind `/dev/dri` |
+| `SANDBOX_SHELL_DBUS` | 未设置 | `1` = bind D-Bus socket |
+| `SANDBOX_SHELL_NO_X11` | 未设置 | `1` = 禁用 X11 |
+| `SANDBOX_SHELL_NO_AUDIO` | 未设置 | `1` = 禁用 PulseAudio |
+| `SANDBOX_SHELL_REAL` | bash | 沙箱*内部*使用的 shell 程序 |
+| `SANDBOX_SHELL_RW` | 空 | 以冒号分隔的额外读写路径 |
+| `SANDBOX_SHELL_NO_POOL` | 未设置 | `1` = 绕开共享池 |
+| `SANDBOX_SHELL_TS` | 在 `$PATH`、`~/bin` 中查找 | `tool-sandbox` 脚本的路径 |
+| `TOOL_SANDBOX_SESSION` | 空 | 会话名：每次调用都在该共享 PID 命名空间中运行 |
+| `TOOL_SANDBOX_CONFIG` | （见上文） | 配置文件路径；为空则禁用 |
+| `TOOL_SANDBOX_NO_ANCESTOR_REPAIR` | 未设置 | `1` = 禁用祖先限额自我修复 |
+| `TS_EXEC` | 见解析顺序 | `ts-exec` 二进制的路径 |
+
+### 命令行参数
+
+`tool-sandbox [options] -- command …`：
+`--mem=`、`--mem-high=`、`--pids=`、`--cpu=`（覆盖限额）、`--cwd=DIR`、
+`--name=NAME`（叶子 cgroup 名称）、`--config=PATH`、`--env=K=V`（可重复）、
+`--no-x11`、`--session=NAME`、`--kill-session=NAME`、`--cgroup-base`（打印解析出
+的 cgroup 子树后退出；`--cgroup-base=PATH` 用于设置它）、`--tmpfs=PATH`（额外的
+tmpfs 挂载）、`--shared-tmp` / `--private-tmp`（在会话的多次调用之间共享
+`/tmp`+`/var/tmp`——在该场景下这就是默认行为——或为每次调用提供新的 tmpfs）。
+`tool-sandbox --help` 打印完整列表。
+
+### 池限额
+
+`tool-sandbox-init` 是幂等的——修改默认值后重新运行即可：
+
+```bash
+POOL_CORES=8 POOL_MEM_BYTES=$((32*1024**3)) bash ~/bin/tool-sandbox-init
+```
+
+也可以直接写 cgroup 文件（记住：`cpu.max` 是每个 100 ms 周期内的微秒数——
+`800000 100000` = 8 核，`80000 100000` = 0.8 核）：
+
+```bash
+cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/tool-sandbox/pool
+echo $((32*1024**3)) > "$cg/memory.max"
+echo '800000 100000' > "$cg/cpu.max"
+echo 8192 > "$cg/pids.max"
+```
+
+### CPU 预算与沙箱内的并行度
+
+`/sys/fs/cgroup` 在 bwrap 内不可见，否则 `nproc`、ninja、OpenMP 和
+`make -j$(nproc)` 会按主机全部 CPU 计算并把配额超售出。因此 `tool-sandbox` 会
+导出 `OMP_NUM_THREADS` = 分配给该叶子的核数；GNU coreutils 的 `nproc`
+（≥ 9.x）会遵循它，于是 `-j$(nproc)` 与预算保持一致。可用
+`SANDBOX_SHELL_NO_CPU_ENV=1` 关闭。显式的 `--env=OMP_NUM_THREADS=1` 总是优先。
+
+## 工具调用隔离是如何工作的（逐步）
+
+1. LLM wrapper（opencode/qwen/dsh）读取 `SHELL` → `sandbox-shell`
+2. `sandbox-shell` 解析环境变量（`SANDBOX_SHELL_*`），构造 `tool-sandbox` 的参数
+3. `tool-sandbox` 加载配置文件，清除自己祖先上的异常限额，随后创建叶子 cgroup
+   `pool/ts-$$-$RANDOM`
+4. 把 `memory.max`、`pids.max`、`cpu.max` 从池复制进叶子（应用配置/环境/CLI 的
+   覆盖）
+5. 构造 bwrap 参数（PID 命名空间、挂载、显示转发……），并导出与叶子 CPU 配额
+   相符的 `OMP_NUM_THREADS`
+6. 子 shell 把自己的 `$BASHPID` 写入叶子的 `cgroup.procs` → 进程离开 wrapper 的
+   systemd scope
+7. 子 shell `exec` bwrap（会话模式下经由 `ts-exec run`），由它运行真正的 shell
+   和命令
+8. 退出时，`EXIT` trap 删除叶子 cgroup（必要时回退到 `cgroup.kill`）
+
+## 共享 PID 命名空间的会话（`ts-exec`）
+
+普通模式下每次工具调用都在*自己*的 PID 命名空间中：`ps` 只看到该次调用，而开发
+服务器（`vite`、测试数据库、watcher）随调用一起消亡。启用会话后，同一个 wrapper
+实例的所有调用都**出生在同一个长命 PID 命名空间**里：`ps` 在调用之间共享，守护
+进程能在调用之间存活，而逐次调用的挂载/网络隔离完全保留（每次调用仍运行自己的
+bwrap）。
+
+`/tmp` 与 `/var/tmp` 遵循同一作用域——在会话的调用之间共享（`--shared-tmp`，使用
+`--session` 时即为默认；`--private-tmp` 恢复为每次调用一个新的 tmpfs）。会话的
+`/tmp` 是 `$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.tmp` 下的一个目录，也就是
+说本来就是 tmpfs，因此共享它不需要任何特权；它的生命周期与 master 相同：master
+已不存在的会话从一个空的 `/tmp` 开始（正如从一个空的 PID 命名空间开始），而
+`--kill-session` 会连同该目录一起清除。意义恰恰就在开发服务器这种场景：某次调用
+写下的 unix socket、pid 文件或 `TMPDIR` 临时内容，下一次调用还在原地。有一个需要
+知晓的边界：tmpfs 不计入 `memory.max`，因此 `/tmp` 内失控的写入者受
+`/run/user/$UID` 的容量约束，而不是池的限额。
+
+当 wrapper 随其 systemd scope 一起死亡、再也没人来调用 `--kill-session` 时，没有
+什么会回收这样的目录；所以下一个启动的会话会清扫那些 master 进程号
+（`<socket>.pid`）已死的目录——任何创建不足两分钟的都被放过，因为并行启动中的
+会话还没有 pid 文件。
+
+```bash
+tool-sandbox --session=dev --cwd=$PWD -- ./server &      # 开发服务器继续存活
+tool-sandbox --session=dev --cwd=$PWD -- ps -ef          # ……并且在这里看得见
+tool-sandbox --kill-session=dev                          # 端掉整个会话
+```
+
+通常你不需要手工传这个参数：`start-*.sh` 会把 `TOOL_SANDBOX_SESSION` 导出进服务器的
+scope，`tool-sandbox` 自行从环境中取得。
+
+**架构。** 每个会话有一个 `ts-exec master`（静态、零依赖的 Rust 程序，与
+`tool-sandbox` 放在一起），由它持有该命名空间：
+
+1. `master` fork 出 C1：`setsid` → `unshare(CLONE_NEWUSER)` → 写入自己的
+   uid/gid map（在 unshare *之前*捕获；必须先于 PID ns 的 clone——一旦
+   `pid_ns_for_children` 不同，内核就拒绝写 map）→ `unshare(CLONE_NEWPID)` →
+   `unshare(CLONE_NEWNS)` → 把 `/` 置为 `rprivate`。
+2. C1 fork 出 C2（`serve`，即 ns 的 init/pid 1），它挂载会话的 `/proc`——bwrap
+   需要在该命名空间*内部*看到 `/proc/<pid>/ns/*`，才能
+   `--namespace=pid=…` 进入其中——随后开始服务
+   `$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.sock`。
+3. 每次调用：`tool-sandbox` 执行 `ts-exec run`，它连接上去，*经由 serve*（绝不
+   用 `setns`）fork 出一个位于命名空间**内部**的 `gate`，gate 再执行平常的 bwrap
+   （去掉 `--unshare-pid`/`--die-with-parent`）并对其 `setsid`。帧协议：
+   `TSX1|type|len|payload` + 通过 `SCM_RIGHTS` 传递的 pidfd。`RUN` 载荷会带上
+   元素个数（`TSX2` 头），因为 argv 中本来就允许出现空字符串；`run` 先用 `PING`
+   探测 master，面对早于该格式的 master 时，要么退回旧编码，要么（当调用确实
+   *需要*空参数时）明确失败。
+4. 拆除：杀掉客户端的进程组 → `run` 死亡 → `serve` 看到 EOF 并给 gate 一下，
+   gate 对调用所在的整个会话进程组发 SIGKILL（规范地使用 `setsid` 的守护进程会
+   存活下来，正如终端语义）。`stop`（经由 pid 文件）杀掉 master → `pdeathsig`
+   链清除 serve 以及命名空间内的所有进程。若 `serve` 崩溃，master 会重新拉起它。
+
+**注意。**
+
+- 在会话内，调用以命名空间的 root 身份运行（映射后的 uid 0）；它们在共享 bind
+  挂载上创建的文件仍带主机的 uid。
+- `--unshare-user` 仍用于*外层*的调用隔离；会话模式下的嵌套 bwrap 走 bwrap 的
+  root 路径（不嵌套 userns）。
+- cgroup 记账不变：每次调用仍在 `pool/` 下获得自己的叶子；master 位于
+  `pool/master-<name>`（在任何调用的叶子之外，因此调用拆除永远不会碰到它）。
+- 调试：`TSX_DEBUG=1`，日志在
+  `$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.log`。
+- 重新构建：`bash build.sh`（内部使用 `nix develop -f ts-exec-dev.nix`）或
+  `nix build .#ts-exec`（见*部署*）。包装器按 `$TS_EXEC` → 脚本同目录 →
+  `$PATH` 找到二进制。
+
+## 下游补丁（qwen-code、dsh）
+
+整条 `SHELL=sandbox-shell` 链路毫无意义，除非代理确实*通过 `$SHELL` 执行它的
+工具调用*——而 qwen-code 与 dsh 都在各自的 shell 执行器里硬编码了
+`bash`/`/bin/bash`。这些小的下游补丁让它们尊重 `$SHELL`，于是包装器（叶子
+cgroup + bwrap，以及 `ts-exec` 会话）无需在代理侧改任何配置即可生效。
+
+`patches/` 中的副本是**参考快照**；请把它们接入实际产出你的 qwen-code 与 dsh
+包的那套 build/overlay（派生的 `patches` 属性）。请保持文件**名称**稳定：Nix
+把单文件路径字面量加入 store 时命名为 `hash(content)-basename`，因此仅仅改个
+名字就会白白改动派生的 hash（以及整场 pnpm 构建）。
+
+| 补丁 | 改动位置 | 目的 |
+|---|---|---|
+| `qwen-code/qwen-code-shell-utils.patch` | `core/src/utils/shell-utils.ts` | `getShellConfiguration()` 返回 `$SHELL` → Shell 工具在 `sandbox-shell` 下运行 |
+| `qwen-code/qwen-code-runtime-shell.patch` | `core/src/sandbox/runtime-shell.ts` | 内部沙箱路径（bwrap/Landlock）同样处理，那里硬编码了 `/bin/bash` |
+| `dsh/dsh-bash-local.patch` | `shell/bash-local/src/index.ts` | `LocalBashExecutor` 使用 `$SHELL` 而非硬编码的 `bash` |
+| `dsh/dsh-bash-sandbox.patch` | `shell/bash-sandbox/src/index.ts` | `SandboxBashExecutor.confine()` 把 `$SHELL` 透传进沙箱 argv |
+
+版本升级后重新生成：解包新的 `src`（例如
+`nix-build -E '...fetchFromGitHub...'`），先试
+`patch -p1 --dry-run < <patch>`；若某个 hunk 被拒绝，就针对新源码重做该改动并用
+`git diff -- <file> > <patch>` 重新生成（路径必须保留 `a/packages/...` 前缀），
+然后按惯例更新打包中的 `version`/`hash`/`rev`。
+
+## 常见问题
+
+下面是一份确实遇到过、并且如今已被设计本身化解的问题清单：
+
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| 一切都以零点几核的速度蠕动 | 叶子的某个**祖先**上有残留限额（例如基础节点上的遗留值），或 `cpu.max` 单位弄错（`60000` = 0.6 核） | 自我修复：`tool-sandbox` 在每次调用前清除祖先上的异常限额（stderr 上会看到 `repaired stray ancestor limit …`；用 `TOOL_SANDBOX_NO_ANCESTOR_REPAIR=1` 关闭）；`tool-sandbox-init` 每次运行都会把基础节点重置为无限制 |
+| wrapper（守护进程）与某次工具调用一起被 OOM 杀掉 | `pool/` 最终落在了 wrapper 的 scope **内部**，于是 scope 限额也管住了调用 | 重建层级（`tool-sandbox-init`）；池必须是 `app.slice/` 的兄弟节点 |
+| dmesg 中出现 `fork rejected` | 基础节点上有残留的 `pids.max`，或池压力大 | 重新运行 init；调高池的 `pids.max` 或设置 `SANDBOX_SHELL_PIDS` |
+| 构建要么 `make -j1`，要么吃满 64 核 | bwrap 内看不到 cgroup | 导出的 `OMP_NUM_THREADS` 修好了 `-j$(nproc)`；用 `SANDBOX_SHELL_NO_CPU_ENV=1` 关闭 |
+| 旧的 `ts-*` 叶子 cgroup 不断堆积 | 被强制 `kill -9` 的沙箱跳过了 EXIT trap | 对 `pool/` 下 `cgroup.procs` 为空的叶子执行 `rmdir`（它们是空的，不会丢东西） |
+| `pgrep -f` 找到并不存在的“进程” | 它匹配到了包装 shell（其 cmdline 含有该模式）；在 bwrap 内 `/proc/PID/cgroup` 读出来是 `/` | 改为主机侧读取叶子的 `cgroup.procs` |
+| `cannot create cgroup …/tool-sandbox/pool`，或者池存在但什么都没被限制 | 被委派的子树是按 **uid** 划分的（`user-<uid>.slice/user@<uid>.service`）；以为是固定路径，结果把某个用户的池建在另一个用户永远不会出现的地方——而且路径写错不算错误，只是“池不见了” | 由运行时的 uid 解析（`tool-sandbox --cgroup-base` 会显示；在 user namespace 内，外部 uid 取自 `uid_map`，因为那里 `id -u` 读到 0）。非标准 slice 请设置 `CGROUP_BASE` 或配置项 `cgroup_base` |
+| `/run/user/$UID` 被写满，或某会话的 `/tmp` 塞满了别人的临时文件 | 会话的共享 `/tmp` 就住在那里，并且按设计比单次调用更长寿；`mem`/`memory.max` 并不约束 tmpfs。用 `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp` 查看，用 `--kill-session` 拆除已死的会话（新启动的会话会清扫那些 master 已消失的目录） |
+| 在带 **`--session`** 的 wrapper 里**每一次**工具调用都以 `bwrap: --setenv takes two arguments` 失败，而 read/write 工具照常工作 | bwrap 从未拿到完整的 argv：v2 之前的 `RUN` 载荷用 `\0\0` 分隔 argv，于是它在**第一个空元素处被静默截断**——而光秃秃的 `--env=K=` 恰好就是 `--setenv K ""`。每当 `OPENCODE_TERMINAL` 未设置时，`sandbox-shell` 都会发出 `--env=OPENCODE_TERMINAL=`，因此除 opencode（它会导出该变量）之外的任何启动器，都会在第一次调用就杀掉自己的会话 | `RUN` 载荷 v2 携带元素个数（见 `ts-exec.rs`）；客户端先用 `PING` 探测 master，然后要么使用旧编码，要么明确拒绝，且 `sandbox-shell` 不再转发空值。由旧二进制建立的会话必须重建：`tool-sandbox --kill-session=NAME` |
+
+诊断限流——沿祖先链走一遍并读出计数器：
+
+```bash
+base=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/tool-sandbox
+for c in "$base/.." "$base" "$base/pool"; do
+  printf '%-60s cpu.max=%s memory.max=%s\n' "${c}" "$(cat $c/cpu.max)" "$(cat $c/memory.max)"
+done
+grep -E 'nr_periods|nr_throttled|throttled_usec' "$base/cpu.stat"
+```
+
+如果*祖先*上的 `nr_throttled` 接近 `nr_periods`，说明限制来自叶子之上。OOM
+归因：`dmesg | grep 'Memory cgroup out of memory'`——消息里的 cgroup 路径能区分
+wrapper（`app.slice/run-*`）与工具调用叶子（`pool/ts-*`）。
+
+## 许可
+
+GPL-3.0-or-later —— 见 [`LICENSE`](LICENSE)；每个源文件都带有对应的
+`SPDX-License-Identifier` 头。
+
+例外：`patches/` 目录中是派生自上游项目的下游补丁参考快照，它们仍受各自许可
+约束——qwen-code 为 Apache-2.0，deepseek-harness 为 MIT。此处收录仅作文档用途。
+
+## 作者
+
+为 NixOS 上的 LLM 工具调用隔离而作。
+
+**本仓库的全部内容——包括本 README、shell 脚本、`ts-exec.rs`、测试以及补丁参考
+副本——完全由 Qwen 与 DeepSeek 模型生成**（经由作者的 agent 框架）；没有任何
+一行是手写的。
