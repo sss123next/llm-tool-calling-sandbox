@@ -74,6 +74,7 @@ Two corollaries to remember:
 | `sandbox-shell` | Shell wrapper that translates `SHELL` env var into `tool-sandbox` invocations |
 | `ts-exec.rs` | Single-file, zero-dependency Rust daemon: shared PID-ns per session. Build: `bash build.sh` (nix dev shell, plain `rustc`, static) |
 | `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`; static, portable binary) |
+| `flake.nix` / `ts-exec-pkg.nix` | Install ts-exec: `nix profile add .#ts-exec`, `nix develop`, and an overlay for NixOS (`overlays.default`, `x86_64-linux` only) |
 | `tests/` | `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh` |
 | `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Launch agents with sandbox + session (systemd scope, `SHELL=sandbox-shell`) |
 | `LICENSE` | GPL-3.0-or-later (full text) |
@@ -99,6 +100,39 @@ systemctl --user daemon-reload && systemctl --user enable --now tool-sandbox-ini
 # 3. Run an agent with the sandbox
 SHELL=~/bin/sandbox-shell ~/bin/start-qwen.sh serve
 ```
+
+`ts-exec` can come from the flake instead of `build.sh` — the wrapper resolves
+it as `$TS_EXEC` → next to the script → `$PATH`, so installing the binary
+alone is enough:
+
+```bash
+nix build .#ts-exec && ./result/bin/ts-exec   # check the binary
+nix profile add .#ts-exec                     # or: /path/to/repo#ts-exec
+nix develop                                   # build shell (= -f ts-exec-dev.nix)
+```
+
+On a NixOS host, prefer the overlay: it builds `ts-exec` with the system's own
+nixpkgs (the derivation is a plain `final.callPackage ./ts-exec-pkg.nix { }`),
+so no second copy of rustc/gcc appears next to your system's:
+
+```nix
+# flake inputs
+inputs.tool-sandbox.url = "github:sss123next/llm-tool-calling-sandbox";
+
+# module
+{ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.tool-sandbox.overlays.default ];
+  environment.systemPackages = [ pkgs.ts-exec ];   # or users.users.u.packages
+}
+```
+
+The `nixpkgs` input is `flake:nixpkgs` — whatever your registry points at, the
+same convention as `import <nixpkgs> { }` in `ts-exec-dev.nix` — and
+`flake.lock` is deliberately not committed: a lock would pin one machine's
+mirror and rebuild the whole toolchain beside the system's own.  Name one
+explicitly with `--override-input nixpkgs <ref>`.  The package is
+`x86_64-linux` only, because `ts-exec.rs` declares its FFI (syscall numbers
+included) by hand.
 
 Verify: `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/tool-sandbox/pool/memory.max`
 should read `17179869184`, and the parent `tool-sandbox/cpu.max` must read
@@ -317,8 +351,9 @@ Rust, next to `tool-sandbox`) owns the namespace:
   `pool/`; the master lives in `pool/master-<name>` (outside any call's
   leaf, so call teardown never touches it).
 - Debug: `TSX_DEBUG=1`, log at `$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.log`.
-- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`).  The
-  wrapper finds the binary via `$TS_EXEC` → next to the script → `$PATH`.
+- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`) or
+  `nix build .#ts-exec` (see *Deploy*).  The wrapper finds the binary via
+  `$TS_EXEC` → next to the script → `$PATH`.
 
 ## Downstream patches (qwen-code, dsh)
 

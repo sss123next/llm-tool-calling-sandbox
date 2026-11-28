@@ -1,2 +1,14 @@
 # ts-exec static binary: rebuild every time; the archive owns distribution
 ts-exec
+ts-exec-test
+
+# nix build symlinks
+result
+result-*
+
+# Deliberately not committed: the nixpkgs input is "flake:nixpkgs" (resolved
+# through the local registry, exactly like `import <nixpkgs> { }` in
+# ts-exec-dev.nix).  Locking it would pin one machine's mirror and force a
+# second nixpkgs (rustc, gcc, ... ) to rebuild next to the system's own.
+# Pin explicitly when you need to: nix build --override-input nixpkgs ...
+flake.lock
