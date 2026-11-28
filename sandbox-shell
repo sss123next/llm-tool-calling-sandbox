@@ -86,7 +86,11 @@ fi
 
 # Pass through essential env
 TS_OPTS+=(--env=TERM="${TERM:-xterm-256color}")
-TS_OPTS+=(--env=OPENCODE_TERMINAL="${OPENCODE_TERMINAL:-}")
+# Only pass variables that actually HAVE a value. `--env=K=` reaches the sandbox
+# as `--setenv K ""` — an empty argv element — and a session master older than
+# payload v2 truncated argv at the first empty element, so bwrap died on the
+# scraps ("--setenv takes two arguments") on EVERY call of such a session.
+[[ -n "${OPENCODE_TERMINAL:-}" ]] && TS_OPTS+=(--env=OPENCODE_TERMINAL="$OPENCODE_TERMINAL")
 TS_OPTS+=(--env=PATH="${PATH:-/run/current-system/sw/bin:/bin:/usr/bin}")
 
 # Always bind the working directory

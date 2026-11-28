@@ -41,6 +41,16 @@ chk "/tmp не течёт между вызовами" "tmp-ok" "$out"
 out=$($TS --cwd=$W -- /bin/sh -c 'echo $HOME' 2>&1)
 chk "HOME проброшен" "/home" "$out"
 
+echo "--- 4b. пустые значения env/аргументов (регрессия) ---"
+# `--env=K=` превращается в `--setenv K ""`, то есть в ПУСТОЙ элемент argv.
+# До payload v2 ts-exec обрезал argv на первом пустом элементе, bwrap получал
+# обрезанный набор и умирал с "--setenv takes two arguments" — на каждом
+# вызове сессии, при живых read/write (они через шелл не идут).
+out=$($TS --cwd=$W --env=OPENCODE_TERMINAL= -- /bin/sh -c 'echo env-empty-ok' 2>&1)
+chk "--env=K= не ломает вызов" "env-empty-ok" "$out"
+out=$($TS --cwd=$W -- /bin/sh -c 'printf "[%s]" "$@"' sh a "" b 2>&1)
+chk "пустой аргумент доживает до команды" "[a][][b]" "$out"
+
 echo "--- 5. exit code ---"
 $TS --cwd=$W -- /bin/sh -c 'exit 42' >/dev/null 2>&1
 chk "rc=42" "42" "$?"

@@ -10,10 +10,20 @@
 //   ts-exec gate -- ARGV...                  internal: block on fd 3, then exec
 //
 // Frame: "TSX1" | type u32 LE | payload len u32 LE | payload   (+ SCM_RIGHTS fds)
-//   RUN   payload = cwd\0 env...\0\0 argv...\0\0 ; SCM: stdin stdout stderr
+//   RUN   payload v2 = "TSX2"\0 cwd\0 nenv\0 env...\0 nargs\0 argv...\0
+//                      ; SCM: stdin stdout stderr
+//         Element counts are explicit because the old payload (still accepted:
+//         decode_v1) delimited argv with "\0\0" and therefore TRUNCATED argv at
+//         the first empty element. A single `--setenv KEY ""` (what a bare
+//         `--env=KEY=` turns into) silently cut argv there, and bwrap then died
+//         with "--setenv takes two arguments" before exec'ing anything.
 //   PIDFD payload = gatepid u32 LE               ; SCM: pidfd
 //   GO    payload empty
 //   EXIT  payload = code u32 LE | sig u32 LE
+//   PING  payload empty -> PING payload "TSX2"   ; capability probe. An old
+//         master does not know the type and drops the connection, which is
+//         exactly the "legacy master" answer `run` needs to pick the codec.
+//   ERR   payload = message                      ; call rejected
 //
 // Zero dependencies: libc FFI declared by hand, build = plain rustc.
 #![allow(non_camel_case_types)]
@@ -33,10 +43,15 @@ use std::time::Duration;
 // ------------------------------------------------------------------ consts
 
 const MAGIC: &[u8; 4] = b"TSX1";
+/// RUN payload v2 marker / PING reply. Empty argv elements are only
+/// representable in v2, hence the capability probe.
+const RUN_V2: &[u8] = b"TSX2";
 const T_RUN: u32 = 1;
 const T_GO: u32 = 2;
 const T_EXIT: u32 = 3;
 const T_PIDFD: u32 = 4;
+const T_PING: u32 = 6;
+const T_ERR: u32 = 7;
 
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
@@ -337,7 +352,29 @@ fn parse_scm_fds(buf: &[u8], ctllen: usize, out: &mut Vec<i32>) {
 
 // ------------------------------------------------------------- body codec
 
+fn put_item(b: &mut Vec<u8>, s: &[u8]) {
+    b.extend_from_slice(s);
+    b.push(0);
+}
+
+/// RUN payload v2: every element is counted, so empty strings round-trip.
 fn encode_body(cwd: &str, env: &[String], argv: &[String]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_item(&mut b, RUN_V2);
+    put_item(&mut b, cwd.as_bytes());
+    put_item(&mut b, env.len().to_string().as_bytes());
+    for e in env {
+        put_item(&mut b, e.as_bytes());
+    }
+    put_item(&mut b, argv.len().to_string().as_bytes());
+    for a in argv {
+        put_item(&mut b, a.as_bytes());
+    }
+    b
+}
+
+/// Pre-v2 payload, kept so a new master keeps serving an old `run` client.
+fn encode_body_v1(cwd: &str, env: &[String], argv: &[String]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(cwd.as_bytes());
     b.push(0);
@@ -354,24 +391,58 @@ fn encode_body(cwd: &str, env: &[String], argv: &[String]) -> Vec<u8> {
     b
 }
 
+fn to_strings(parts: &[&[u8]]) -> Vec<String> {
+    parts
+        .iter()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
 fn decode_body(b: &[u8]) -> Option<(String, Vec<String>, Vec<String>)> {
-    // split on "\0\0": [cwd\0 env...\0] [\0 argv...\0] — encode put a 0 after cwd,
-    // then env items each \0, then a bare 0 terminator, then argv items each \0, bare 0.
-    let mut parts: Vec<&[u8]> = b.split(|c| *c == 0).collect();
+    let parts: Vec<&[u8]> = b.split(|c| *c == 0).collect();
+    if parts.first() == Some(&RUN_V2) {
+        decode_v2(&parts)
+    } else {
+        decode_v1(&parts)
+    }
+}
+
+/// ["TSX2", cwd, nenv, env*nenv, nargs, argv*nargs, ""]
+fn decode_v2(parts: &[&[u8]]) -> Option<(String, Vec<String>, Vec<String>)> {
+    if parts.len() < 5 || parts[0] != RUN_V2 {
+        return None;
+    }
+    let cwd = String::from_utf8_lossy(parts[1]).into_owned();
+    let nenv: usize = std::str::from_utf8(parts[2]).ok()?.parse().ok()?;
+    let idx_nargs = 3 + nenv;
+    let nargs: usize = std::str::from_utf8(*parts.get(idx_nargs)?).ok()?.parse().ok()?;
+    // layout: + nenv env items + nargs item + nargs argv items + the empty tail
+    // left by the final separator
+    if nargs == 0 || parts.len() != idx_nargs + 2 + nargs {
+        return None;
+    }
+    let env = to_strings(parts.get(3..idx_nargs)?);
+    let argv = to_strings(parts.get(idx_nargs + 1..idx_nargs + 1 + nargs)?);
+    Some((cwd, env, argv))
+}
+
+/// Legacy payload: cwd\0 env...\0\0 argv...\0\0. argv stops at the first empty
+/// element — a limitation of the format itself, not something we can fix here.
+fn decode_v1(parts: &[&[u8]]) -> Option<(String, Vec<String>, Vec<String>)> {
     if parts.len() < 3 {
         return None;
     }
-    let cwd = String::from_utf8_lossy(parts.remove(0)).into_owned();
-    // parts now: [env..., "", argv..., "", ""]
-    let sepcnt = parts.iter().take_while(|p| !p.is_empty()).count();
-    let env: Vec<String> = parts
+    let cwd = String::from_utf8_lossy(parts[0]).into_owned();
+    // parts now: [cwd, env..., "", argv..., "", ""] handled as before
+    let sepcnt = parts[1..].iter().take_while(|p| !p.is_empty()).count();
+    let env: Vec<String> = parts[1..]
         .iter()
         .take(sepcnt)
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .collect();
     // after env: one empty, then argv items until next empty
     let mut argv: Vec<String> = Vec::new();
-    for p in &parts[sepcnt + 1..] {
+    for p in parts.get(1 + sepcnt + 1..).unwrap_or(&[]) {
         if p.is_empty() {
             break;
         }
@@ -491,12 +562,25 @@ fn handle_call(cfd: RawFd, known: &Arc<Mutex<HashSet<i32>>>) -> io::Result<()> {
         Recv::Frame { typ, body, fds } => (typ, body, fds),
         _ => return Ok(()),
     };
+    if typ == T_PING {
+        // capability probe: our presence answers "this master speaks payload v2"
+        return send_frame(cfd, T_PING, RUN_V2, &[]);
+    }
     if typ != T_RUN || fds.len() < 3 {
         return Ok(());
     }
     let (_cwd, env, argv) = match decode_body(&body) {
         Some(x) => x,
-        None => return Ok(()),
+        None => {
+            // never run a half-parsed call: say so and let `run` fail loudly
+            let _ = send_frame(
+                cfd,
+                T_ERR,
+                b"unparsable RUN payload (master/run version mismatch? restart the session: tool-sandbox --kill-session=NAME)",
+                &[],
+            );
+            return Ok(());
+        }
     };
     let (stdin_fd, stdout_fd, stderr_fd) = (fds[0], fds[1], fds[2]);
 
@@ -668,9 +752,42 @@ fn host_pid_from_pidfd(pfd: RawFd) -> Result<u32, String> {
     Err("no Pid line in pidfd fdinfo".into())
 }
 
+/// Does the session master speak payload v2 (i.e. can it carry empty argv
+/// elements)? A master predating the probe does not know T_PING and drops the
+/// connection — that EOF is the "legacy master" answer.
+fn probe_v2(sock_path: &str) -> bool {
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let tv = Timeval { sec: 2, usec: 0 };
+    unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &tv as *const Timeval as *const c_void,
+            std::mem::size_of::<Timeval>() as u32,
+        )
+    };
+    let (sa, slen) = sockaddr_un(sock_path);
+    if unsafe { connect(fd, &sa, slen) } != 0 || send_frame(fd, T_PING, &[], &[]).is_err() {
+        unsafe { close(fd) };
+        return false;
+    }
+    let ok = match recv_frame(fd) {
+        Ok(Recv::Frame { typ, body, .. }) => typ == T_PING && body == RUN_V2,
+        _ => false,
+    };
+    unsafe { close(fd) };
+    ok
+}
+
 fn run_full(sock_path: &str, leaf: &str, argv: &[String]) -> io::Result<i32> {
     let dbg = std::env::var("TSX_DEBUG").is_ok();
     let d = |m: &str| if dbg { eprintln!("[tsx run] {m}"); };
+    let v2 = probe_v2(sock_path);
+    d(&format!("master payload v2={v2}"));
     // parent (tool-sandbox wrapper) died suddenly -> die too, so serve sees
     // the socket EOF and gate wipes the call instead of orphaning it
     unsafe { prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) };
@@ -690,16 +807,33 @@ fn run_full(sock_path: &str, leaf: &str, argv: &[String]) -> io::Result<i32> {
     let env: Vec<String> = std::env::vars()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    let body = encode_body(&cwd, &env, argv);
+    let body = if v2 {
+        encode_body(&cwd, &env, argv)
+    } else {
+        if argv.iter().any(|a| a.is_empty()) {
+            return Err(io::Error::other(
+                "session master is too old to carry empty arguments (it would \
+                 truncate argv and bwrap would die on the scraps); restart it: \
+                 tool-sandbox --kill-session=NAME",
+            ));
+        }
+        encode_body_v1(&cwd, &env, argv)
+    };
     send_frame(cfd, T_RUN, &body, &[0, 1, 2])?;
     d("RUN sent");
 
-    let (typ, _, fds) = match recv_frame(cfd)? {
+    let (typ, rbody, fds) = match recv_frame(cfd)? {
         Recv::Frame { typ, body, fds } => (typ, body, fds),
         Recv::Eof => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "master gone")),
         Recv::Again => return Err(io::Error::other("master slow")),
     };
     d(&format!("rsp typ={typ} fds={:?}", fds));
+    if typ == T_ERR {
+        return Err(io::Error::other(format!(
+            "master: {}",
+            String::from_utf8_lossy(&rbody)
+        )));
+    }
     if typ != T_PIDFD || fds.is_empty() {
         return Err(io::Error::other("expected pidfd frame"));
     }
@@ -1181,4 +1315,76 @@ fn gate(argv: &[String]) -> ! {
         }
     }
     exit(wcode)
+}
+
+// ------------------------------------------------------------- unit tests
+//
+// cargo-less: rustc --test --edition 2021 ts-exec.rs -o /tmp/tsx-test && /tmp/tsx-test
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn rt(cwd: &str, env: &[&str], argv: &[&str]) -> Option<(String, Vec<String>, Vec<String>)> {
+        decode_body(&encode_body(cwd, &s(env), &s(argv)))
+    }
+
+    #[test]
+    fn roundtrip_plain() {
+        let (cwd, env, argv) = rt("/w", &["PATH=/bin"], &["/bin/sh", "-c", "true"]).unwrap();
+        assert_eq!(cwd, "/w");
+        assert_eq!(env, s(&["PATH=/bin"]));
+        assert_eq!(argv, s(&["/bin/sh", "-c", "true"]));
+    }
+
+    /// The regression this codec exists for: a bare `--env=K=` turns into
+    /// `--setenv K ""`, the old "\0\0"-delimited payload cut argv at that empty
+    /// element, and bwrap died on the scraps with
+    /// "--setenv takes two arguments" — every tool call of the session, with no
+    /// way for the caller to see that arguments had been thrown away.
+    #[test]
+    fn roundtrip_empty_argv_element() {
+        let argv = [
+            "bwrap",
+            "--setenv",
+            "OPENCODE_TERMINAL",
+            "",
+            "--setenv",
+            "PATH",
+            "/bin",
+        ];
+        let (_, _, got) = rt("/w", &["TERM=xterm"], &argv).unwrap();
+        assert_eq!(got, s(&argv));
+    }
+
+    #[test]
+    fn roundtrip_empty_everything() {
+        let (cwd, env, argv) = rt("", &[""], &["", ""]).unwrap();
+        assert_eq!(cwd, "");
+        assert_eq!(env, vec!["".to_string()]);
+        assert_eq!(argv, vec!["".to_string(), "".to_string()]);
+    }
+
+    /// An old `run` client against a new master must keep working exactly as
+    /// before (the master is upgraded first, the client may not be).
+    #[test]
+    fn legacy_payload_still_decodes() {
+        let body = encode_body_v1("/w", &s(&["PATH=/bin"]), &s(&["/bin/sh", "-c", "true"]));
+        let (cwd, env, argv) = decode_body(&body).unwrap();
+        assert_eq!(cwd, "/w");
+        assert_eq!(env, s(&["PATH=/bin"]));
+        assert_eq!(argv, s(&["/bin/sh", "-c", "true"]));
+    }
+
+    /// A half-parsed payload must never reach exec.
+    #[test]
+    fn garbage_payload_is_rejected_not_run() {
+        assert!(decode_body(b"").is_none());
+        assert!(decode_body(b"TSX2\0/w\0not-a-number\0\0").is_none());
+        // promises 3 argv items, carries 1
+        assert!(decode_body(b"TSX2\0/w\00\03\0true\0").is_none());
+    }
 }

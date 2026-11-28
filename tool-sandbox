@@ -590,6 +590,11 @@ fi
 
 # Additional user env vars (these win over the computed defaults above)
 for kv in "${ENV_VARS[@]}"; do
+  # "FOO" (no '=') used to mean FOO=FOO, which is never what anyone meant
+  if [[ "$kv" != *=* || -z "${kv%%=*}" ]]; then
+    echo "tool-sandbox: --env: ignoring malformed entry '$kv' (want NAME=VALUE)" >&2
+    continue
+  fi
   BWRAP_ARGS+=(--setenv "${kv%%=*}" "${kv#*=}")
 done
 

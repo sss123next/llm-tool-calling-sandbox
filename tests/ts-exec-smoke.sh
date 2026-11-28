@@ -24,6 +24,10 @@ echo "  [$out] rc=$rc"
 host_pid=$(readlink /proc/self/ns/pid); sess_pid=$(echo "$out" | grep -o 'pid:\[[0-9]*\]')
 [[ "$sess_pid" && "$sess_pid" != "pid:[$host_pid]" ]] && echo "  OK   pidns сессии != host ($sess_pid)" || { echo "  FAIL pidns: $sess_pid vs $host_pid"; fail=1; }
 
+echo "--- 1b. пустые элементы argv (payload v2) ---"
+out=$($TE run --socket=$S -- /bin/sh -c 'printf "[%s]" "$@"' sh a "" b "" 2>&1)
+chk "пустой аргумент доживает до команды" "[a][][b][]" "$out"
+
 echo "--- 2. shared ps: демон живёт между вызовами ---"
 $TE run --socket=$S -- $NBW "${ARGS[@]}" -- /bin/sh -c 'nohup sleep 711 >/dev/null 2>&1 & echo bg' >/dev/null
 sleep 0.3

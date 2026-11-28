@@ -297,6 +297,10 @@ Rust, next to `tool-sandbox`) owns the namespace:
    `gate` **into** the ns (via serve, never `setns`), and the gate execs the
    usual bwrap (minus `--unshare-pid`/`--die-with-parent`) and `setsid`s
    it. Frame protocol: `TSX1|type|len|payload` + `SCM_RIGHTS` pidfd.
+   The `RUN` payload counts its elements (`TSX2` header) because argv may
+   legitimately contain empty strings; `run` probes the master with `PING`
+   first and falls back to the old encoding (or fails loudly, if the call
+   *needs* an empty argument) against a master that predates the format.
 4. Teardown: kill the client's process group → `run` dies → `serve` sees EOF
    and pids the gate, which SIGKILLs the call's whole session group (proper
    `setsid` daemons escape, exactly like terminal semantics). `stop` (via
@@ -357,6 +361,7 @@ mitigated by design:
 | Builds use `make -j1` or all 64 cores | Missing cgroup visibility inside bwrap | Exported `OMP_NUM_THREADS` fixes `-j$(nproc)`; `SANDBOX_SHELL_NO_CPU_ENV=1` to opt out |
 | Old `ts-*` leaf cgroups pile up | Forced `kill -9` of a sandbox skipped the EXIT trap | `rmdir` leaves with empty `cgroup.procs` under `pool/` (they are empty; nothing to lose) |
 | `pgrep -f` finds "processes" that don't exist | It matches the wrapper shell whose cmdline contains the pattern; inside bwrap `/proc/PID/cgroup` reads `/` | Read the leaf's `cgroup.procs` from the host side instead |
+| In a `--session` wrapper **every** tool call dies with `bwrap: --setenv takes two arguments`, while read/write tools keep working | bwrap never got its whole argv: the pre-v2 `RUN` payload delimited argv with `\0\0`, so it was **silently truncated at the first empty element** — and a bare `--env=K=` is exactly `--setenv K ""`. `sandbox-shell` sent `--env=OPENCODE_TERMINAL=` whenever that variable was unset, so any launcher other than opencode (which exports it) killed its own session at the first call | `RUN` payload v2 carries element counts (see `ts-exec.rs`); the client probes the master with `PING` and either uses the legacy encoding or refuses loudly, and `sandbox-shell` no longer forwards empty values. Sessions started by an old binary must be recreated: `tool-sandbox --kill-session=NAME` |
 
 Diagnosing throttling — walk the ancestor chain and read the counters:
 
