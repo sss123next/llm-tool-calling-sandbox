@@ -324,8 +324,8 @@ the budget.  Opt out with `SANDBOX_SHELL_NO_CPU_ENV=1`.  An explicit
 
 Plain mode puts every tool call in its *own* PID namespace: `ps` shows only
 that call, and dev servers (`vite`, test dbs, watchers) die with the call.
-With a session, all calls of one wrapper instance are **born into one long
-lived PID namespace**: `ps` is shared across calls, daemons survive between
+With a session, all calls of one wrapper instance are **born into one long-lived
+PID namespace**: `ps` is shared across calls, daemons survive between
 them, while per-call mount/net isolation is fully kept (each call still runs
 its own bwrap).
 
@@ -376,7 +376,7 @@ Rust, next to `tool-sandbox`) owns the namespace:
    first and falls back to the old encoding (or fails loudly, if the call
    *needs* an empty argument) against a master that predates the format.
 4. Teardown: kill the client's process group → `run` dies → `serve` sees EOF
-   and pids the gate, which SIGKILLs the call's whole session group (proper
+   and pings the gate, which SIGKILLs the call's whole session group (proper
    `setsid` daemons escape, exactly like terminal semantics). `stop` (via
    the pidfile) kills master → `pdeathsig` chain wipes serve and every
    process in the ns. Master respawns `serve` if it crashes.

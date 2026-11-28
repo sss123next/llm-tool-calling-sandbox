@@ -88,7 +88,7 @@ wrapper 的 2G 不再约束它。
 `cgroup_base = …`）可以覆盖它。
 
 ```bash
-# 1. 安装脚本（必须位于可执行的 filesystem 上）
+# 1. 安装脚本（必须位于可执行的文件系统上）
 install -m755 tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
 
 # 2. 启动池（并在每次开机时启动）
@@ -126,7 +126,7 @@ inputs.tool-sandbox.url = "github:sss123next/llm-tool-calling-sandbox";
 
 `nixpkgs` input 就是 `flake:nixpkgs`——即你的 registry 指向何处就用何处，与
 `ts-exec-dev.nix` 里的 `import <nixpkgs> { }` 是同一约定；`flake.lock` 是有意
-不提交的：lock 会把项目钉死在一台机器的镜像上，并在系统工具链旁边重建整整一套。
+不提交的：lock 会把项目钉死在一台机器的镜像上，并在系统旁边重建一整套工具链。
 如需显式指定，请用 `--override-input nixpkgs <ref>`。该包仅支持
 `x86_64-linux`，因为 `ts-exec.rs` 中的 FFI（包括 syscall 编号）都是手写声明的。
 
@@ -173,7 +173,7 @@ systemd-run --scope --user \
 
 **取值展开。** 开头的 `~` 展开为 `$HOME`，随后取值还会经由 shell 进一步展开，
 因此 `$VAR`、`${VAR}` 与 `~user` 都可用。正因为存在这种展开，该文件属于
-**可信输入**——请确保其所有者是你本人，且不属于组/其他人可写。
+**可信输入**——请确保其所有者是你本人，且组内与其他用户不可写。
 
 **键。**
 
@@ -280,7 +280,7 @@ echo 8192 > "$cg/pids.max"
 ### CPU 预算与沙箱内的并行度
 
 `/sys/fs/cgroup` 在 bwrap 内不可见，否则 `nproc`、ninja、OpenMP 和
-`make -j$(nproc)` 会按主机全部 CPU 计算并把配额超售出。因此 `tool-sandbox` 会
+`make -j$(nproc)` 会按主机全部 CPU 计算，导致配额被超售。因此 `tool-sandbox` 会
 导出 `OMP_NUM_THREADS` = 分配给该叶子的核数；GNU coreutils 的 `nproc`
 （≥ 9.x）会遵循它，于是 `-j$(nproc)` 与预算保持一致。可用
 `SANDBOX_SHELL_NO_CPU_ENV=1` 关闭。显式的 `--env=OMP_NUM_THREADS=1` 总是优先。
@@ -305,7 +305,7 @@ echo 8192 > "$cg/pids.max"
 
 普通模式下每次工具调用都在*自己*的 PID 命名空间中：`ps` 只看到该次调用，而开发
 服务器（`vite`、测试数据库、watcher）随调用一起消亡。启用会话后，同一个 wrapper
-实例的所有调用都**出生在同一个长命 PID 命名空间**里：`ps` 在调用之间共享，守护
+实例的所有调用都**出生在同一个长生命周期 PID 命名空间**里：`ps` 在调用之间共享，守护
 进程能在调用之间存活，而逐次调用的挂载/网络隔离完全保留（每次调用仍运行自己的
 bwrap）。
 
@@ -321,7 +321,7 @@ bwrap）。
 
 当 wrapper 随其 systemd scope 一起死亡、再也没人来调用 `--kill-session` 时，没有
 什么会回收这样的目录；所以下一个启动的会话会清扫那些 master 进程号
-（`<socket>.pid`）已死的目录——任何创建不足两分钟的都被放过，因为并行启动中的
+（`<socket>.pid`）已死的目录——创建不足两分钟的目录一律放过，因为并行启动中的
 会话还没有 pid 文件。
 
 ```bash
@@ -351,7 +351,7 @@ scope，`tool-sandbox` 自行从环境中取得。
    元素个数（`TSX2` 头），因为 argv 中本来就允许出现空字符串；`run` 先用 `PING`
    探测 master，面对早于该格式的 master 时，要么退回旧编码，要么（当调用确实
    *需要*空参数时）明确失败。
-4. 拆除：杀掉客户端的进程组 → `run` 死亡 → `serve` 看到 EOF 并给 gate 一下，
+4. 拆除：杀掉客户端的进程组 → `run` 死亡 → `serve` 看到 EOF 并向 gate 发信号，
    gate 对调用所在的整个会话进程组发 SIGKILL（规范地使用 `setsid` 的守护进程会
    存活下来，正如终端语义）。`stop`（经由 pid 文件）杀掉 master → `pdeathsig`
    链清除 serve 以及命名空间内的所有进程。若 `serve` 崩溃，master 会重新拉起它。
@@ -380,7 +380,7 @@ cgroup + bwrap，以及 `ts-exec` 会话）无需在代理侧改任何配置即�
 `patches/` 中的副本是**参考快照**；请把它们接入实际产出你的 qwen-code 与 dsh
 包的那套 build/overlay（派生的 `patches` 属性）。请保持文件**名称**稳定：Nix
 把单文件路径字面量加入 store 时命名为 `hash(content)-basename`，因此仅仅改个
-名字就会白白改动派生的 hash（以及整场 pnpm 构建）。
+名字就会白白改动派生的 hash（以及整个 pnpm 构建）。
 
 | 补丁 | 改动位置 | 目的 |
 |---|---|---|
