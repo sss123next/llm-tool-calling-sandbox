@@ -398,7 +398,11 @@ Rust, next to `tool-sandbox`) owns the namespace:
   `pool/`; the master lives in `pool/master-<name>` (outside any call's
   leaf, so call teardown never touches it).
 - Debug: `TSX_DEBUG=1`, log at `sessions/<name>.log`.
-- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`).
+- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`); a Nix
+  build also lives inline in the desktop profile flake (`llm-tools` block of
+  `~/nix/desktop1/ext/flake.nix`, `nix profile upgrade ext`). The wrapper
+  finds the binary via `$TS_EXEC` → next to the script → `$PATH` → the
+  `/tmp/opencode/tsb/ts-exec` dev mirror.
 
 ## Troubleshooting
 
