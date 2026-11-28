@@ -185,7 +185,7 @@ Note: the `150%` row measured 1.50 because that run requested 150%, not 250%;
 ## CPU budget visibility inside the sandbox
 
 `/sys/fs/cgroup` is not visible inside bwrap, so `nproc`, ninja's default job
-count, OpenMP and `make -j$(nproc)` would assume all host CPUs (32 here) and
+count, OpenMP and `make -j$(nproc)` would assume all host CPUs and
 oversubscribe the quota.  `tool-sandbox` therefore exports:
 
 ```
@@ -201,7 +201,7 @@ OpenMP thread counts follow the cgroup budget.  Verified:
 | `--cpu=2` | 2 | 2 |
 | `--cpu=250%` | 3 | 3 |
 | `--cpu=3 --env=OMP_NUM_THREADS=1` | 1 (explicit wins) | 1 |
-| `SANDBOX_SHELL_NO_CPU_ENV=1` | unset | 32 (all host CPUs) |
+| `SANDBOX_SHELL_NO_CPU_ENV=1` | unset | host CPU count (all) |
 
 If an agent still builds with `make -j1`, that is the agent's own command line,
 not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
@@ -216,13 +216,13 @@ not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
 | `tool-sandbox-init.service` | systemd user unit to run `tool-sandbox-init` at boot |
 | `sandbox-shell` | Shell wrapper that translates `SHELL` env var into `tool-sandbox` invocations |
 | `ts-exec.rs` | Single-file, zero-dependency Rust daemon: shared PID-ns per session (see below). Build: `bash build.sh` (nix dev shell, plain `rustc`, static) |
-| `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`); mirrors the binary to `/tmp/opencode/tsb/ts-exec` because `/mnt/data` is noexec |
+| `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`; static, portable binary) |
 | `tests/session-e2e.sh` | 11-step e2e matrix for `--session` mode |
 | `start-opencode-web.sh` | Launch opencode with sandbox (sets `SHELL=sandbox-shell`, 2G scope) |
 | `start-qwen.sh` | Launch qwen with sandbox |
 | `start-dsh-web.sh` | Launch dsh with sandbox |
 | `LICENSE` | GPL-3.0-or-later (full text) |
-| `patches/qwen-code/` | Reference copies of downstream qwen-code patches (live versions in `~/nix/common_overlays`; see *Downstream patches*) |
+| `patches/qwen-code/` | Reference copies of downstream qwen-code patches (see *Downstream patches*) |
 | `patches/dsh/` | Reference copies of downstream deepseek-harness patches (same) |
 | `README.md` | This file |
 
@@ -241,8 +241,7 @@ not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
 ### Quick start
 
 ```bash
-# 1. Copy scripts to a noexec-free location
-#    (/home/sss/bin is a separate btrfs subvolume without noexec)
+# 1. Copy scripts to a location on an exec-capable filesystem
 mkdir -p ~/bin
 cp tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
 chmod +x ~/bin/*
@@ -285,7 +284,7 @@ limits.  Adapt the resource values to your hardware:
 
 ```bash
 exec systemd-run --scope --user \
-  -E SHELL=/home/sss/bin/sandbox-shell \
+  -E SHELL="$HOME/bin/sandbox-shell" \
   -E TOOL_SANDBOX_SESSION="qwen-$$-$RANDOM" \
   -p MemoryLow=128M \
   -p MemoryMax=2G \
@@ -422,11 +421,8 @@ Rust, next to `tool-sandbox`) owns the namespace:
   `pool/`; the master lives in `pool/master-<name>` (outside any call's
   leaf, so call teardown never touches it).
 - Debug: `TSX_DEBUG=1`, log at `sessions/<name>.log`.
-- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`); a Nix
-  build also lives inline in the desktop profile flake (`llm-tools` block of
-  `~/nix/desktop1/ext/flake.nix`, `nix profile upgrade ext`). The wrapper
-  finds the binary via `$TS_EXEC` → next to the script → `$PATH` → the
-  `/tmp/opencode/tsb/ts-exec` dev mirror.
+- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`).  The
+  wrapper finds the binary via `$TS_EXEC` → next to the script → `$PATH`.
 
 ## Downstream patches (qwen-code, dsh)
 
@@ -436,14 +432,12 @@ The whole `SHELL=sandbox-shell` chain is pointless unless the agent actually
 make them honour `$SHELL`, so the wrapper (cgroup leaf + bwrap, and `ts-exec`
 sessions) is picked up with no config change on the agent side.
 
-The copies in `patches/` are **reference snapshots**; the ones actually
-applied by the builds live in `~/nix/common_overlays` (`patches/qwen-code-*.patch`
-and `patches/dsh-*.patch`, wired from `qwen-code.nix` / `deepseek-harness.nix`).
-Edit there first, then sync the result back here so this repo keeps a
-documented, versioned record of what the sandbox integration depends on.
-Keep the file **names** identical on both sides: Nix adds a single-file path
-literal to the store as `hash(content)-basename`, so a rename alone churns
-the derivation hash (and the whole pnpm build) for nothing.
+The copies in `patches/` are **reference snapshots**; wire them into whatever
+build/overlay produces your qwen-code and dsh packages (the `patches`
+attribute of the derivation).  Keep the file **names** stable: Nix adds a
+single-file path literal to the store as `hash(content)-basename`, so a
+rename alone churns the derivation hash (and the whole pnpm build) for
+nothing.
 
 | Patch | Touches | Purpose |
 |---|---|---|
@@ -458,8 +452,7 @@ Regenerating after a version bump: unpack the new `src` (e.g. `nix-build -E
 '...fetchFromGitHub...'`), try `patch -p1 --dry-run < <patch>`; on a rejected
 hunk, redo the edit against the new source and regenerate with
 `git diff -- <file> > <patch>` (paths must keep the `a/packages/...`
-prefixes), update the copy under `~/nix/common_overlays/patches` in place,
-then bump `version`/`hash`/`rev` in the overlay as usual.
+prefixes), then bump `version`/`hash`/`rev` in the packaging as usual.
 
 ## Troubleshooting
 
@@ -553,7 +546,7 @@ matching `SPDX-License-Identifier` header.
 Exception: the `patches/` directory holds reference snapshots of downstream
 patches derived from upstream projects, which stay under their own licenses —
 qwen-code is Apache-2.0, deepseek-harness is MIT.  They are reproduced here
-for documentation only; the canonical copies live in `~/nix/common_overlays`.
+for documentation only.
 
 ## Author
 
