@@ -69,23 +69,32 @@ P=$!; sleep 1.2; kill -INT -$P 2>/dev/null || kill -INT $P; wait $P; rc=$?
 chk "INT -> 130" "130" "$rc"
 
 echo "--- 7. leaf-cgroup: вызов в своём leaf под pool ---"
-$TS --cwd=$W -- /run/current-system/sw/bin/sleep 3 >/dev/null 2>&1 &
+$TS --name=leafchk --cwd=$W -- /run/current-system/sw/bin/sleep 3 >/dev/null 2>&1 &
 P=$!; sleep 1
-found=0
-if [[ -w "$CG/pool" ]]; then
-  for d in "$CG"/pool/ts-* "$CG"/ts-*; do
-    [[ -f "$d/cgroup.procs" ]] || continue
-    n=$(grep -c . "$d/cgroup.procs" 2>/dev/null); n=${n:-0}
-    [[ $n -gt 0 ]] || continue
-    first=$(head -1 "$d/cgroup.procs")
-    comm=$(cat /proc/$first/comm 2>/dev/null)
-    case $comm in sleep|bwrap|sh|ts-exec) found=1; echo "  leaf $(basename $d): $n proc, старший=$comm";; esac
+leaf="$CG/pool/leafchk"
+if [[ -d "$leaf" ]]; then
+  procs=$(cat "$leaf/cgroup.procs" 2>/dev/null)
+  n=$(printf '%s\n' $procs | grep -c .); n=${n:-0}
+  # Список процессов сам по себе ничего не доказывает: вне сессии в leaf сидит
+  # bwrap, в сессии — клиент ts-exec (comm = как бы его ни скопировали), а в
+  # пуле по соседству лежат master-* всех остальных сессий.  Смотрим cmdline.
+  found=0
+  for p in $procs; do
+    cl=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+    case " $cl" in *leafchk*|*"sleep 3"*) found=1; echo "  leaf pid=$p: ${cl:0:58}" ;; esac
   done
-  [[ $found == 1 ]] && echo "  OK   leaf содержит дерево вызова" || { echo "  FAIL leaf пуст/не найден"; fail=1; }
+  if [[ $n -gt 0 && $found == 1 ]]; then
+    echo "  OK   leaf $(basename "$leaf"): $n proc, вызов на месте"
+  else
+    echo "  FAIL leaf $leaf: procs=$n, процесса вызова в нём нет"; fail=1
+  fi
+elif mkdir -p "$CG/pool/.probe" 2>/dev/null; then
+  # пул создаётся, а leaf для вызова не появился — это регрессия раскладки
+  echo "  FAIL leaf пуст/не найден: нет $leaf"; fail=1
+  rmdir "$CG/pool/.probe" 2>/dev/null
 else
-  # cgroupfs пользователя сюда не примонтирован (песочница/контейнер): leaf
-  # создать нельзя, это не регрессия — проверка живёт на хосте.
-  echo "  SKIP leaf-cgroup: $CG/pool недоступен на запись"
+  # ни пула, ни возможности его создать: cgroupfs не делегирован (контейнер).
+  echo "  SKIP leaf-cgroup: $CG/pool недоступен (нет делегированного cgroupfs)"
 fi
 wait $P
 
