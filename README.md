@@ -215,6 +215,9 @@ not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
 | `tool-sandbox-init` | One-time setup: creates hierarchy, sets pool limits, clears base limits, enables controllers |
 | `tool-sandbox-init.service` | systemd user unit to run `tool-sandbox-init` at boot |
 | `sandbox-shell` | Shell wrapper that translates `SHELL` env var into `tool-sandbox` invocations |
+| `ts-exec.rs` | Single-file, zero-dependency Rust daemon: shared PID-ns per session (see below). Build: `bash build.sh` (nix dev shell, plain `rustc`, static) |
+| `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`); mirrors the binary to `/tmp/opencode/tsb/ts-exec` because `/mnt/data` is noexec |
+| `tests/session-e2e.sh` | 11-step e2e matrix for `--session` mode |
 | `start-opencode-web.sh` | Launch opencode with sandbox (sets `SHELL=sandbox-shell`, 2G scope) |
 | `start-qwen.sh` | Launch qwen with sandbox |
 | `start-dsh-web.sh` | Launch dsh with sandbox |
@@ -280,12 +283,16 @@ limits.  Adapt the resource values to your hardware:
 ```bash
 exec systemd-run --scope --user \
   -E SHELL=/home/sss/bin/sandbox-shell \
+  -E TOOL_SANDBOX_SESSION="qwen-$$-$RANDOM" \
   -p MemoryLow=128M \
   -p MemoryMax=2G \
   -p CPUQuota=200% \
   -p MemorySwapMax=0 \
   qwen serve "$@"
 ```
+
+`TOOL_SANDBOX_SESSION` gives every tool call of that server instance a
+shared PID namespace — see *Shared PID-ns sessions* below.
 
 ## Configuration
 
@@ -307,6 +314,8 @@ Set environment variables before launching the wrapper:
 | `SANDBOX_SHELL_REAL` | bash | Shell binary used *inside* the sandbox |
 | `SANDBOX_SHELL_RW` | empty | Colon-separated list of extra read-write paths |
 | `SANDBOX_SHELL_NO_POOL` | not set | Set to `1` to bypass shared pool |
+| `SANDBOX_SHELL_TS` | search `$PATH`, `~/bin` | Explicit path to the `tool-sandbox` script |
+| `TOOL_SANDBOX_SESSION` | empty | Session name: run every call in a shared PID ns (same as `--session=`) |
 
 ### Pool limits
 
@@ -340,6 +349,56 @@ echo 8192 > "$cg/pids.max"                       # 8192 PIDs
    leaves the wrapper's systemd scope
 7. The subshell `exec`s bwrap, which runs the real shell and the command
 8. On exit, the `EXIT` trap removes the leaf cgroup (with `cgroup.kill` fallback)
+
+## Shared PID-ns sessions (`ts-exec`)
+
+Plain mode puts every tool call in its *own* PID namespace: `ps` shows only
+that call, and dev servers (`vite`, test dbs, watchers) die with the call.
+With a session, all calls of one wrapper instance are **born into one long
+lived PID namespace**: `ps` is shared across calls, daemons survive between
+them, while per-call mount/net/tmp isolation is fully kept (each call still
+runs its own bwrap).
+
+```bash
+tool-sandbox --session=dev --cwd=$PWD -- ./server &      # dev server lives on
+tool-sandbox --session=dev --cwd=$PWD -- ps -ef          # ...and is visible here
+tool-sandbox --kill-session=dev                          # nuke the whole session
+```
+
+Usually you never pass the flag by hand: `start-*.sh` export
+`TOOL_SANDBOX_SESSION` into the server scope and `tool-sandbox` picks it up
+from the environment.
+
+**Architecture.** A per-session `ts-exec master` (static, zero-dependency
+Rust, next to `tool-sandbox`) owns the namespace:
+
+1. `master` forks C1: `setsid` → `unshare(CLONE_NEWUSER)` → write own
+   uid/gid maps (captured *before* unshare; must precede the PID ns clone —
+   the kernel refuses maps once `pid_ns_for_children` differs) →
+   `unshare(CLONE_NEWPID)` → `unshare(CLONE_NEWNS)` → `/` made `rprivate`.
+2. C1 forks C2 (`serve`, ns init/pid 1), which mounts the session's `/proc`
+   — bwrap needs `/proc/<pid>/ns/*` *inside* the ns to
+   `--namespace=pid=…` into it — then serves `$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.sock`.
+3. Each call: `tool-sandbox` execs `ts-exec run`, which connects, forks a
+   `gate` **into** the ns (via serve, never `setns`), and the gate execs the
+   usual bwrap (minus `--unshare-pid`/`--die-with-parent`) and `setsid`s
+   it. Frame protocol: `TSX1|type|len|payload` + `SCM_RIGHTS` pidfd.
+4. Teardown: kill the client's process group → `run` dies → `serve` sees EOF
+   and pids the gate, which SIGKILLs the call's whole session group (proper
+   `setsid` daemons escape, exactly like terminal semantics). `stop` (via
+   the pidfile) kills master → `pdeathsig` chain wipes serve and every
+   process in the ns. Master respawns `serve` if it crashes.
+
+**Notes.**
+- Inside the session, calls run as the ns root (uid 0 mapped); files they
+  create on shared bind mounts still carry host uid 1000.
+- `--unshare-user` remains for the *outer* call isolation; nested bwrap in
+  session mode uses bwrap's as-root path (no nested userns).
+- cgroup accounting is unchanged: each call still gets its leaf under
+  `pool/`; the master lives in `pool/master-<name>` (outside any call's
+  leaf, so call teardown never touches it).
+- Debug: `TSX_DEBUG=1`, log at `sessions/<name>.log`.
+- Rebuild: `bash build.sh` (uses `nix develop -f ts-exec-dev.nix`).
 
 ## Troubleshooting
 

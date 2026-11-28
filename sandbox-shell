@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# sandbox-shell — sandbox-aware shell wrapper for LLM tool calls
+#
+# Mimics a standard shell interface (accepts -c "command" or script files)
+# and wraps execution in bwrap + cgroup isolation.
+#
+# Display support (auto-detected by tool-sandbox unless overridden):
+#   - X11: binds /tmp/.X11-unix + .Xauthority, passes DISPLAY
+#   - Wayland: binds wayland socket, passes WAYLAND_DISPLAY + XDG_RUNTIME_DIR
+#   - PulseAudio: binds pulse socket, passes PULSE_SERVER
+#   - GPU (/dev/dri): disabled by default; set SANDBOX_SHELL_GPU=1 to enable
+#
+# Protocol (what opencode's shell tool calls):
+#   sandbox-shell -c "command" [name_for_$0]
+#   sandbox-shell script.sh [args...]
+#
+# Environment (optional overrides):
+#   SANDBOX_SHELL_MEM       Per-call memory limit (default: none — uses pool)
+#   SANDBOX_SHELL_PIDS      Per-call max PIDs (default: none — uses pool)
+#   SANDBOX_SHELL_CPU       Per-call CPU quota (default: none — uses pool)
+#   SANDBOX_SHELL_REAL      Real shell inside sandbox (default: bash)
+#   SANDBOX_SHELL_NO_NET    Set to "1" to ISOLATE network (default: enabled)
+#   SANDBOX_SHELL_GPU       Set to "1" to bind /dev/dri (GPU acceleration)
+#   SANDBOX_SHELL_DBUS      Set to "1" to bind session D-Bus socket
+#   SANDBOX_SHELL_RW        Colon-separated additional RW paths
+#   SANDBOX_SHELL_NO_POOL   Set to "1" to bypass shared pool
+#   SANDBOX_SHELL_NO_X11    Set to "1" to disable X11 forwarding
+#   SANDBOX_SHELL_NO_AUDIO  Set to "1" to disable PulseAudio forwarding
+#   SANDBOX_SHELL_TS        Explicit path to the tool-sandbox script
+#
+# Session sharing (shared pid ns across tool calls of one server):
+#   TOOL_SANDBOX_SESSION    Session name; exported by start-*.sh into the
+#                           server scope so every call inherits it.
+#
+set -euo pipefail
+
+# Ensure PATH includes tool-sandbox location
+export PATH="/home/sss/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
+
+REAL_SHELL="${SANDBOX_SHELL_REAL:-/run/current-system/sw/bin/bash}"
+TOOL_SANDBOX="${SANDBOX_SHELL_TS:-}"
+[[ -n "$TOOL_SANDBOX" ]] || TOOL_SANDBOX="$(command -v tool-sandbox)"
+
+if [[ -z "$TOOL_SANDBOX" ]]; then
+  for try in /home/sss/bin/tool-sandbox /run/current-system/sw/bin/tool-sandbox; do
+    if [[ -x "$try" ]]; then
+      TOOL_SANDBOX="$try"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$TOOL_SANDBOX" ]]; then
+  echo "FATAL: tool-sandbox not found" >&2
+  exit 1
+fi
+
+# Build tool-sandbox options from environment
+declare -a TS_OPTS=()
+
+# Per-call resource overrides
+[[ -n "${SANDBOX_SHELL_MEM:-}" ]]  && TS_OPTS+=(--mem="$SANDBOX_SHELL_MEM")
+[[ -n "${SANDBOX_SHELL_PIDS:-}" ]] && TS_OPTS+=(--pids="$SANDBOX_SHELL_PIDS")
+[[ -n "${SANDBOX_SHELL_CPU:-}" ]]  && TS_OPTS+=(--cpu="$SANDBOX_SHELL_CPU")
+
+# Display and device options
+[[ "${SANDBOX_SHELL_NO_NET:-}" == "1" ]] && TS_OPTS+=(--no-net)
+[[ "${SANDBOX_SHELL_GPU:-}" == "1" ]]   && TS_OPTS+=(--gpu)
+[[ "${SANDBOX_SHELL_DBUS:-}" == "1" ]]  && TS_OPTS+=(--dbus)
+[[ "${SANDBOX_SHELL_NO_X11:-}" == "1" ]]   && TS_OPTS+=(--no-x11)
+[[ "${SANDBOX_SHELL_NO_AUDIO:-}" == "1" ]] && TS_OPTS+=(--no-audio)
+
+# Additional RW paths
+if [[ -n "${SANDBOX_SHELL_RW:-}" ]]; then
+  IFS=':' read -ra RWPATHS <<< "$SANDBOX_SHELL_RW"
+  for p in "${RWPATHS[@]}"; do
+    TS_OPTS+=(--rw="$p")
+  done
+fi
+
+# Pool bypass
+[[ "${SANDBOX_SHELL_NO_POOL:-}" == "1" ]] && TS_OPTS+=(--no-pool)
+
+# Pass through essential env
+TS_OPTS+=(--env=TERM="${TERM:-xterm-256color}")
+TS_OPTS+=(--env=OPENCODE_TERMINAL="${OPENCODE_TERMINAL:-}")
+TS_OPTS+=(--env=PATH="${PATH:-/run/current-system/sw/bin:/bin:/usr/bin}")
+
+# Always bind the working directory
+TS_OPTS+=(--rw="$PWD")
+
+# Execute via tool-sandbox → sandbox
+exec "$TOOL_SANDBOX" "${TS_OPTS[@]}" -- "$REAL_SHELL" "$@"

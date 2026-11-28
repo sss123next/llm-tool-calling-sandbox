@@ -34,6 +34,11 @@
 #   --no-audio      Disable PulseAudio forwarding
 #   --gpu           Bind /dev/dri (GPU acceleration; default: off)
 #   --dbus          Bind session D-Bus socket (default: off)
+#   --session=NAME  Run the call inside a shared, persistent PID namespace
+#                   ("session"): all calls with the same NAME see each other's
+#                   processes; daemons survive between calls. Master is
+#                   auto-started; per-call mount/net isolation unchanged.
+#   --kill-session=NAME  Stop the session master (kills the whole session ns)
 #   --rw=PATH       Mount a path read-write (can be repeated)
 #   --ro=PATH       Mount a path read-only (can be repeated)
 #   --env=K=V       Set environment variable (can be repeated)
@@ -120,6 +125,8 @@ FORCE_AUDIO=""
 FORCE_NO_AUDIO=""
 FORCE_GPU=""
 FORCE_DBUS=""
+SESSION=""
+KILL_SESSION=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -138,6 +145,8 @@ while [[ $# -gt 0 ]]; do
     --no-audio)     FORCE_NO_AUDIO="1"; shift ;;
     --gpu)          FORCE_GPU="1"; shift ;;
     --dbus)         FORCE_DBUS="1"; shift ;;
+    --session=*)    SESSION="${1#*=}"; shift ;;
+    --kill-session=*) KILL_SESSION="${1#*=}"; shift ;;
     --rw=*)         RW_MOUNTS+=("${1#*=}"); shift ;;
     --ro=*)         RO_MOUNTS+=("${1#*=}"); shift ;;
     --env=*)        ENV_VARS+=("${1#*=}"); shift ;;
@@ -148,6 +157,10 @@ while [[ $# -gt 0 ]]; do
     --)             shift; break ;;
     -h|--help)
       echo "Usage: tool-sandbox [options] -- command [args...]"
+      echo "  --session=NAME          run call inside a shared pid-ns session (daemons"
+      echo "                          survive between calls, shared ps; or env"
+      echo "                          TOOL_SANDBOX_SESSION=NAME)"
+      echo "  --kill-session=NAME     tear a session down (master + everything in its ns)"
       echo "See source for all options."
       exit 0
       ;;
@@ -156,6 +169,34 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# ts-exec binary: next to this script by default. If that copy cannot be
+# exec'd (noexec mount, e.g. /mnt/data — exit 126) fall back to the build
+# mirror. Override with TS_EXEC=...
+_tsx_usable() {
+  [[ -x "$1" ]] || return 1
+  "$1" >/dev/null 2>&1
+  local rc=$?
+  [[ $rc != 126 && $rc != 127 ]]
+}
+_TS_EXEC_DEFAULT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/ts-exec"
+if ! _tsx_usable "$_TS_EXEC_DEFAULT"; then
+  _TS_EXEC_DEFAULT="/tmp/opencode/tsb/ts-exec"
+fi
+TS_EXEC="${TS_EXEC:-$_TS_EXEC_DEFAULT}"
+
+# Session can also come from the environment: start-*.sh export
+# TOOL_SANDBOX_SESSION into the server scope, so EVERY tool call of one
+# server instance shares a single pid namespace without extra flags.
+if [[ -z "$SESSION" && -n "${TOOL_SANDBOX_SESSION:-}" ]]; then
+  SESSION="$TOOL_SANDBOX_SESSION"
+fi
+
+# --- Session teardown request: stop master + its whole pid ns, then done ---
+if [[ -n "$KILL_SESSION" ]]; then
+  _sess_sock="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions/$KILL_SESSION.sock"
+  exec "$TS_EXEC" stop --socket="$_sess_sock"
+fi
 
 if [[ $# -eq 0 ]]; then
   echo "FATAL: no command specified" >&2
@@ -485,6 +526,41 @@ done
 
 BWRAP_ARGS+=(--die-with-parent)
 
+# --- Shared-PID-ns session (ts-exec) ---
+# With --session, the call is BORN into a long-lived session pid namespace
+# (ts-exec master serves it). The sandbox keeps its own mount/ipc/uts/net
+# isolation, but drops --unshare-pid (shared ps across calls) and
+# --die-with-parent (dev servers must outlive the call; kills are handled
+# by the serve->gate->bwrap pdeathsig chain instead).
+SESS_SOCK=""
+if [[ -n "$SESSION" ]]; then
+  SESS_DIR="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions"
+  SESS_SOCK="$SESS_DIR/$SESSION.sock"
+  mkdir -p "$SESS_DIR"
+  for _i in "${!BWRAP_ARGS[@]}"; do
+    case "${BWRAP_ARGS[$_i]}" in
+      --unshare-pid|--die-with-parent) unset 'BWRAP_ARGS[_i]' ;;
+    esac
+  done
+  if ! "$TS_EXEC" ping --socket="$SESS_SOCK" 2>/dev/null; then
+    "$TS_EXEC" master --socket="$SESS_SOCK" >>"$SESS_DIR/$SESSION.log" 2>&1 &
+    _mp=$!
+    disown 2>/dev/null || true
+    # detach from this wrapper's systemd scope: live in the tool-sandbox pool
+    _mcg="$CGROUP_POOL/master-$SESSION"
+    mkdir -p "$_mcg" 2>/dev/null || true
+    echo "$_mp" > "$_mcg/cgroup.procs" 2>/dev/null || true
+    for _try in $(seq 1 30); do
+      "$TS_EXEC" ping --socket="$SESS_SOCK" 2>/dev/null && break
+      sleep 0.1
+    done
+    if ! "$TS_EXEC" ping --socket="$SESS_SOCK" 2>/dev/null; then
+      echo "tool-sandbox: session master did not start (see $SESS_DIR/$SESSION.log)" >&2
+      exit 125
+    fi
+  fi
+fi
+
 # --- Execute ---
 # Strategy: launch bwrap in background, write its PID to the per-call cgroup,
 # then wait. This keeps the tool-sandbox shell OUT of the per-call cgroup,
@@ -494,6 +570,10 @@ BWRAP_ARGS+=(--die-with-parent)
 # The subshell is synchronous (no &), so its exit status is directly available.
 (
   echo "$BASHPID" > "$CGROUP_INVOCATION/cgroup.procs" 2>/dev/null || true
+  if [[ -n "$SESS_SOCK" ]]; then
+    exec "$TS_EXEC" run --socket="$SESS_SOCK" --leaf="$CGROUP_INVOCATION" -- \
+      "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"
+  fi
   exec "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"
 )
 status=$?

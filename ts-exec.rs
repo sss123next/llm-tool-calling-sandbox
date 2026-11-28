@@ -125,11 +125,19 @@ extern "C" {
     fn setsid() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, opts: c_int) -> c_int;
     fn unshare(op: c_int) -> c_int;
+    fn mount(
+        src: *const std::ffi::c_char,
+        dst: *const std::ffi::c_char,
+        fs: *const std::ffi::c_char,
+        flags: u64,
+        data: *const std::ffi::c_void,
+    ) -> c_int;
     fn fork() -> c_int;
     fn prctl(opt: c_int, a1: c_ulong, a2: c_ulong, a3: c_ulong, a4: c_ulong) -> c_int;
     fn _exit(code: c_int) -> !;
     fn getuid() -> u32;
     fn getgid() -> u32;
+    fn open(path: *const std::ffi::c_char, flags: c_int, ...) -> c_int;
     fn poll(fds: *mut Pollfd, nfds: u64, timeout: c_int) -> c_int;
     fn accept4(fd: c_int, addr: *mut c_void, len: *mut u32, flags: c_int) -> c_int;
     fn sigemptyset(set: *mut sigset_t) -> c_int;
@@ -545,7 +553,9 @@ fn handle_call(cfd: RawFd, known: &Arc<Mutex<HashSet<i32>>>) -> io::Result<()> {
         }
     };
     send_frame(cfd, T_PIDFD, &pid.to_le_bytes(), &[pf.as_raw_fd()])?;
-    drop(pf);
+    // keep our own pidfd: EOF-kill must not hit a recycled pid after reap
+    let held_pf = pf.as_raw_fd();
+    std::mem::forget(pf);
 
     // wait for GO; if the caller vanished, kill the blocked gate
     let go = match recv_frame(cfd)? {
@@ -556,29 +566,49 @@ fn handle_call(cfd: RawFd, known: &Arc<Mutex<HashSet<i32>>>) -> io::Result<()> {
     if !go {
         unsafe {
             kill(pid, 9);
+            kill(-pid, 9);
         }
     }
 
     // relay thread: run queues signals as T_SIG frames (it cannot signal us
-    // directly across userns). EOF = run died: kill the call.
+    // directly across userns). EOF = run died: kill the call (pidfd-checked).
     {
         std::thread::spawn(move || loop {
             match recv_frame(cfd) {
                 Ok(Recv::Frame { typ, body, .. }) => {
                     if typ == T_SIG && body.len() >= 4 {
                         let sig = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                        // group kill: the call's launcher is a session
+                        // leader (gate setsid), so the whole call tree gets
+                        // it — while properly detached daemons (own setsid)
+                        // escape, exactly like terminal semantics
                         unsafe {
+                            kill(-pid, sig);
                             kill(pid, sig);
                         }
                     }
                 }
                 Ok(Recv::Eof) => {
-                    unsafe {
-                        kill(pid, 9);
+                    // pidfd becomes readable when the process is gone
+                    let mut p = Pollfd { fd: held_pf, events: 1, revents: 0 };
+                    let rev = unsafe { poll(&mut p, 1, 0) };
+                    if rev == 0 {
+                        // SIGUSR2 = internal "client gone": gate wipes the
+                        // call's whole session group (we cannot do it here:
+                        // the command tree hangs off gate's child, and a
+                        // hard kill of gate would orphan it via pdeathsig
+                        // only one level deep)
+                        unsafe {
+                            kill(pid, 12);
+                        }
                     }
+                    unsafe { close(held_pf) };
                     break;
                 }
-                _ => break,
+                _ => {
+                    unsafe { close(held_pf) };
+                    break;
+                }
             }
         });
     }
@@ -638,6 +668,9 @@ fn host_pid_from_pidfd(pfd: RawFd) -> Result<u32, String> {
 fn run_full(sock_path: &str, leaf: &str, argv: &[String]) -> io::Result<i32> {
     let dbg = std::env::var("TSX_DEBUG").is_ok();
     let d = |m: &str| if dbg { eprintln!("[tsx run] {m}"); };
+    // parent (tool-sandbox wrapper) died suddenly -> die too, so serve sees
+    // the socket EOF and gate wipes the call instead of orphaning it
+    unsafe { prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) };
     let cfd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
     if cfd < 0 {
         return Err(last_err());
@@ -735,6 +768,15 @@ fn run_full(sock_path: &str, leaf: &str, argv: &[String]) -> io::Result<i32> {
 
 const CLONE_NEWPID: c_int = 0x2000_0000;
 const CLONE_NEWUSER: c_int = 0x1000_0000;
+const CLONE_NEWNS: c_int = 0x0002_0000;
+const MS_NOSUID: u64 = 0x2;
+const MS_NODEV: u64 = 0x4;
+const MS_NOEXEC: u64 = 0x8;
+const MS_REC: u64 = 0x4000;
+// NB: on recent kernels the legacy MS_MGC_VAL bit (0x800, baked into the
+// old glibc MS_PRIVATE=0x40800) makes the propagation op EINVAL. Modern
+// uapi/util-linux use the bare bit: 1<<18.
+const MS_PRIVATE: u64 = 1 << 18;
 const PR_SET_PDEATHSIG: c_int = 1;
 const PR_SET_CHILD_SUBREAPER: c_int = 36;
 
@@ -774,26 +816,104 @@ fn master(sock: &str) -> ! {
         if stop {
             break;
         }
+        // capture ids BEFORE the new userns: once unshared and unmapped,
+        // getuid() reads 65534 and the self-map would be rejected
+        let my_uid = unsafe { getuid() };
+        let my_gid = unsafe { getgid() };
         let c1 = unsafe { fork() };
         if c1 == 0 {
             // C1: create the session pid ns (owned by a fresh self-mapped
             // user ns — unprivileged CLONE_NEWPID alone is EPERM), run serve
             // as the ns init, and wait.
             unsafe { setsid() };
-            if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWPID) } < 0 {
-                eprintln!("master: unshare(CLONE_NEWUSER|CLONE_NEWPID): {}", last_err());
+            if unsafe { unshare(CLONE_NEWUSER) } < 0 {
+                eprintln!("master: unshare(CLONE_NEWUSER): {}", last_err());
                 unsafe { _exit(120) };
             }
             // single self-mapping: ns-root <-> our host uid/gid
-            let uid = unsafe { getuid() };
-            let gid = unsafe { getgid() };
-            let _ = fs::write("/proc/self/setgroups", b"deny");
-            let _ = fs::write("/proc/self/uid_map", format!("0 {uid} 1"));
-            let _ = fs::write("/proc/self/gid_map", format!("0 {gid} 1"));
+            // (NB: must be plain open(O_WRONLY) — std fs::write uses
+            // O_CREAT|O_TRUNC which procfs rejects with EINVAL)
+            let uid = my_uid;
+            let gid = my_gid;
+            fn proc_write(path: &str, data: &[u8]) -> io::Result<()> {
+                use std::ffi::CString;
+                let p = CString::new(path).unwrap();
+                let fd = unsafe { open(p.as_ptr(), 1 /*O_WRONLY*/) };
+                if fd < 0 {
+                    return Err(last_err());
+                }
+                let n = unsafe { write(fd, data.as_ptr() as *const c_void, data.len()) };
+                unsafe { close(fd) };
+                if n < 0 {
+                    return Err(last_err());
+                }
+                Ok(())
+            }
+            proc_write("/proc/self/setgroups", b"deny").ok();
+            if let Err(e) = proc_write("/proc/self/uid_map", format!("0 {uid} 1").as_bytes()) {
+                eprintln!("master: uid_map: {e}");
+            }
+            if let Err(e) = proc_write("/proc/self/gid_map", format!("0 {gid} 1").as_bytes()) {
+                eprintln!("master: gid_map: {e}");
+            }
+            // pid ns AFTER mapping: an unprivileged uid_map write is refused
+            // once the userns has pid_ns_for_children != the writer's active pidns
+            if unsafe { unshare(CLONE_NEWPID) } < 0 {
+                eprintln!("master: unshare(CLONE_NEWPID): {}", last_err());
+                unsafe { _exit(121) };
+            }
+            // Own mount ns with procfs bound to the new pid ns. Without it,
+            // session pids would resolve through the HOST /proc (pids
+            // disagree with the filesystem view and break every pid->ns
+            // consumer, e.g. nested bwrap's namespace_ids_read).
+            if unsafe { unshare(CLONE_NEWNS) } < 0 {
+                eprintln!("master: unshare(CLONE_NEWNS): {}", last_err());
+                unsafe { _exit(122) };
+            }
+            // Detach mount propagation FIRST: NixOS mounts /proc shared, and
+            // without this the fresh procfs would propagate back onto the
+            // host and hide the real /proc.
+            // (NB: no MS_SILENT here — for propagation changes the kernel
+            // rejects any bit outside MS_{PRIVATE,SHARED,SLAVE,UNBINDABLE,REC})
+            let src_none = std::ffi::CString::new("none").unwrap();
+            let mp_root = std::ffi::CString::new("/").unwrap();
+            if unsafe {
+                mount(
+                    src_none.as_ptr(),
+                    mp_root.as_ptr(),
+                    std::ptr::null(),
+                    MS_REC | MS_PRIVATE,
+                    std::ptr::null(),
+                )
+            } < 0
+            {
+                eprintln!("master: mount(/ , private): {}", last_err());
+                unsafe { _exit(123) };
+            }
             unsafe { prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) };
             let c2 = unsafe { fork() };
             if c2 == 0 {
                 unsafe { prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0) };
+                // procfs must be mounted INSIDE the new pid ns: the kernel
+                // binds a fresh proc superblock to the mounter's active pid
+                // ns, and C1 still lives in the host one. This /proc is what
+                // keeps pid numbers and the filesystem view consistent for
+                // everything in the session (incl. nested bwrap).
+                let fs_proc = std::ffi::CString::new("proc").unwrap();
+                let mp_proc = std::ffi::CString::new("/proc").unwrap();
+                if unsafe {
+                    mount(
+                        fs_proc.as_ptr(),
+                        mp_proc.as_ptr(),
+                        fs_proc.as_ptr(),
+                        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        std::ptr::null(),
+                    )
+                } < 0
+                {
+                    eprintln!("master: serve: mount(/proc): {}", last_err());
+                    unsafe { _exit(124) };
+                }
                 let _ = serve(sock);
                 unsafe { _exit(1) };
             }
@@ -954,14 +1074,14 @@ fn gate(argv: &[String]) -> ! {
         exit(125);
     }
     unsafe { G_SELFPIPE = sp };
-    for s in [1, 2, 3, 15] {
+    for s in [1, 2, 3, 12, 15] {
         unsafe { signal(s, gate_relay_sig as usize) };
     }
     // hold signals until the child exists
     unsafe {
         let mut set: sigset_t = std::mem::zeroed();
         sigemptyset(&mut set);
-        for s in [1, 2, 3, 15] {
+        for s in [1, 2, 3, 12, 15] {
             sigaddset(&mut set, s);
         }
         sigprocmask(SIG_BLOCK, &set, std::ptr::null_mut());
@@ -989,7 +1109,7 @@ fn gate(argv: &[String]) -> ! {
             // the child must NOT inherit that mask (fork+exec preserve it!)
             let mut set: sigset_t = std::mem::zeroed();
             sigemptyset(&mut set);
-            for s in [1, 2, 3, 15] {
+            for s in [1, 2, 3, 12, 15] {
                 sigaddset(&mut set, s);
             }
             sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
@@ -1009,7 +1129,7 @@ fn gate(argv: &[String]) -> ! {
     unsafe {
         let mut set: sigset_t = std::mem::zeroed();
         sigemptyset(&mut set);
-        for s in [1, 2, 3, 15] {
+        for s in [1, 2, 3, 12, 15] {
             sigaddset(&mut set, s);
         }
         sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
@@ -1030,8 +1150,17 @@ fn gate(argv: &[String]) -> ! {
             let n = unsafe { read(sp[0], pend.as_mut_ptr() as *mut c_void, pend.len()) };
             for i in 0..n.max(0) as usize {
                 let sig = pend[i] as c_int;
-                unsafe {
-                    kill(-cp, sig); // whole call's session: bwrap + everything inside
+                if sig == 12 {
+                    // internal teardown (serve saw run's EOF): kill the
+                    // whole call session, then reap and leave
+                    unsafe {
+                        kill(-cp, 9);
+                        kill(cp, 9);
+                    }
+                } else {
+                    unsafe {
+                        kill(-cp, sig); // whole call's session: bwrap + everything inside
+                    }
                 }
             }
         }
