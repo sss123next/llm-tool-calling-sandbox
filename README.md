@@ -195,6 +195,7 @@ you and not group/world-writable.
 | `cpu` | no | Per-call CPU: cores (`2`), percent (`150%`), or raw `"200000 100000"` µs |
 | `pids` | no | Per-call max process count |
 | `cgroup_base` | no | Cgroup subtree to use (default: auto-detected for the uid) |
+| `shared_tmp` | no | `1` (default with a session) shares `/tmp` and `/var/tmp` between the calls of one session; `0` = fresh tmpfs per call |
 | `ro` | yes | Extra read-only bind inside the sandbox |
 | `rw` | yes | Extra read-write bind inside the sandbox |
 
@@ -268,7 +269,10 @@ Read by `sandbox-shell` (set them before launching the wrapper):
 `--mem=`, `--mem-high=`, `--pids=`, `--cpu=` (limit overrides), `--cwd=DIR`,
 `--name=NAME` (leaf cgroup name), `--config=PATH`, `--env=K=V` (repeatable),
 `--no-x11`, `--session=NAME`, `--kill-session=NAME`, `--cgroup-base` (print
-the resolved cgroup subtree and exit; `--cgroup-base=PATH` sets it).
+the resolved cgroup subtree and exit; `--cgroup-base=PATH` sets it),
+`--tmpfs=PATH` (extra tmpfs mount), `--shared-tmp` / `--private-tmp` (share
+`/tmp`+`/var/tmp` across a session's calls, which is the default there, or
+give each call a fresh tmpfs).
 `tool-sandbox --help` prints the full list.
 
 ### Pool limits
@@ -320,8 +324,26 @@ Plain mode puts every tool call in its *own* PID namespace: `ps` shows only
 that call, and dev servers (`vite`, test dbs, watchers) die with the call.
 With a session, all calls of one wrapper instance are **born into one long
 lived PID namespace**: `ps` is shared across calls, daemons survive between
-them, while per-call mount/net/tmp isolation is fully kept (each call still
-runs its own bwrap).
+them, while per-call mount/net isolation is fully kept (each call still runs
+its own bwrap).
+
+`/tmp` and `/var/tmp` follow the same scope — shared across the session's calls
+(`--shared-tmp`, the default with `--session`; `--private-tmp` restores a fresh
+tmpfs per call).  A session's `/tmp` is a directory under
+`$XDG_RUNTIME_DIR/tool-sandbox/sessions/<name>.tmp`, i.e. tmpfs already, so
+nothing needs privileges to share it, and its lifetime is the master's: a
+session whose master is gone starts with an empty `/tmp` (as it starts with an
+empty pid ns), and `--kill-session` takes the directory out with it.  The point
+is exactly the dev-server case: a unix socket, a pid file or `TMPDIR` scratch
+written by one call is there for the next.  One caveat worth knowing: tmpfs is
+not accounted by `memory.max`, so a runaway writer inside `/tmp` is bounded by
+the size of `/run/user/$UID`, not by the pool's limits.
+
+Nothing reclaims such a directory when a wrapper dies with its systemd scope
+and nobody is left to call `--kill-session`, so the session that starts next
+sweeps the ones whose master's pid (`<socket>.pid`) is dead — anything younger
+than two minutes is left alone, because a session coming up in parallel has no
+pidfile yet.
 
 ```bash
 tool-sandbox --session=dev --cwd=$PWD -- ./server &      # dev server lives on
@@ -413,6 +435,7 @@ mitigated by design:
 | Old `ts-*` leaf cgroups pile up | Forced `kill -9` of a sandbox skipped the EXIT trap | `rmdir` leaves with empty `cgroup.procs` under `pool/` (they are empty; nothing to lose) |
 | `pgrep -f` finds "processes" that don't exist | It matches the wrapper shell whose cmdline contains the pattern; inside bwrap `/proc/PID/cgroup` reads `/` | Read the leaf's `cgroup.procs` from the host side instead |
 | `cannot create cgroup …/tool-sandbox/pool`, or the pool exists but nothing is limited | The delegated subtree is per-**uid** (`user-<uid>.slice/user@<uid>.service`); assuming a fixed one put one user's pool where another user's never is — and a wrong path is not an error, just a missing pool | Resolved from the running uid (`tool-sandbox --cgroup-base` shows it; inside a user namespace the outer uid comes from `uid_map`, since `id -u` reads 0 there). Set `CGROUP_BASE` or config `cgroup_base` for a non-standard slice |
+| `/run/user/$UID` filling up, or a session's `/tmp` full of someone else's scratch | A session's shared `/tmp` lives there and outlives calls by design; `mem`/`memory.max` do not bound tmpfs. Look with `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp`, tear dead sessions down with `--kill-session` (a session that starts sweeps the directories whose master is gone) |
 | In a `--session` wrapper **every** tool call dies with `bwrap: --setenv takes two arguments`, while read/write tools keep working | bwrap never got its whole argv: the pre-v2 `RUN` payload delimited argv with `\0\0`, so it was **silently truncated at the first empty element** — and a bare `--env=K=` is exactly `--setenv K ""`. `sandbox-shell` sent `--env=OPENCODE_TERMINAL=` whenever that variable was unset, so any launcher other than opencode (which exports it) killed its own session at the first call | `RUN` payload v2 carries element counts (see `ts-exec.rs`); the client probes the master with `PING` and either uses the legacy encoding or refuses loudly, and `sandbox-shell` no longer forwards empty values. Sessions started by an old binary must be recreated: `tool-sandbox --kill-session=NAME` |
 
 Diagnosing throttling — walk the ancestor chain and read the counters:

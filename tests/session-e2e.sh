@@ -41,12 +41,29 @@ cmp -s <(readlink /proc/self/ns/pid) $W/n1 && { echo "  FAIL ns == host"; fail=1
 out=$($TS --cwd=$W -- /bin/sh -c 'ps -eo args | grep -cE "[s]ystemd --user|[l]ogind|[x]org" | head -1' 2>&1)
 chk "host-процессы не видны" "0" "$out"
 
-echo "--- 4. per-call изоляция живая ---"
-$TS --cwd=$W -- /bin/sh -c 'echo percall > /tmp/xyz && cat /tmp/xyz' >/dev/null 2>&1
-out=$($TS --cwd=$W -- /bin/sh -c 'test -e /tmp/xyz && echo UTECHKA || echo tmp-ok' 2>&1)
-chk "/tmp не течёт между вызовами" "tmp-ok" "$out"
+echo "--- 4. /tmp общий для сессии (живёт как её pid ns) ---"
+$TS --cwd=$W -- /bin/sh -c 'echo shared > /tmp/xyz; echo vartmp > /var/tmp/xyz' >/dev/null 2>&1
+out=$($TS --cwd=$W -- /bin/sh -c 'cat /tmp/xyz /var/tmp/xyz' 2>&1 | tr '\n' ' ')
+chk "/tmp и /var/tmp доживают до следующего вызова" "shared vartmp" "$out"
+chk "общий /tmp лежит в каталоге сессии" "xyz" \
+  "$(ls "${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions/e2e.tmp" 2>&1)"
+out=$($TS --private-tmp --cwd=$W -- /bin/sh -c 'test -e /tmp/xyz && echo UTECHKA || echo tmp-private' 2>&1)
+chk "--private-tmp: своего /tmp не видит" "tmp-private" "$out"
+out=$($TS --cwd=$W -- /bin/sh -c 'test -e /tmp/xyz && echo shared-still-there' 2>&1)
+chk "после --private-tmp общий /tmp цел" "shared-still-there" "$out"
 out=$($TS --cwd=$W -- /bin/sh -c 'echo $HOME' 2>&1)
 chk "HOME проброшен" "/home" "$out"
+
+echo "--- 4c. мусор: чужой /tmp без мастера выметается, живой — нет ---"
+SD="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions"
+mkdir -p "$SD/ghost.tmp" && echo old > "$SD/ghost.tmp/x"
+touch -d '2 hours ago' "$SD/ghost.tmp" 2>/dev/null || true
+$TSB --session=sweep --cwd=$W -- /bin/sh -c : >/dev/null 2>&1
+chk "мёртвый (2 ч) /tmp выметен при старте сессии" "gone" \
+  "$( [[ -e $SD/ghost.tmp ]] && echo still || echo gone )"
+chk "живой /tmp текущей сессии не тронут" "still" \
+  "$( [[ -e $SD/e2e.tmp ]] && echo still || echo gone )"
+bash $PROJ/tool-sandbox --kill-session=sweep >/dev/null 2>&1
 
 echo "--- 4b. пустые значения env/аргументов (регрессия) ---"
 # `--env=K=` превращается в `--setenv K ""`, то есть в ПУСТОЙ элемент argv.
@@ -113,9 +130,16 @@ chk "e2e не видит демона e2eb" "0" "$out"
 echo "--- 10. kill-session: снос всего ---"
 bash $PROJ/tool-sandbox --kill-session=e2eb >/dev/null 2>&1
 $TSB --kill-session=e2e; echo "  stop rc=$?"
+if [[ -e "${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions/e2e.tmp" ]]; then
+  echo "  FAIL общий /tmp пережил kill-session"; fail=1
+else
+  echo "  OK   общий /tmp снесён вместе с сессией"
+fi
 sleep 0.6
 out=$(bash $PROJ/tool-sandbox --session=e2e --cwd=$W -- /bin/sh -c 'ps -eo args | grep -cE "[s]leep (611|612|615)"' 2>&1)
 chk "все демоны мертвы, master пересоздан автозапуском" "0" "$out"
+out=$(bash $PROJ/tool-sandbox --session=e2e --cwd=$W -- /bin/sh -c 'test -e /tmp/xyz && echo UTECHKA || echo tmp-fresh' 2>&1)
+chk "у нового мастера /tmp пуст" "tmp-fresh" "$out"
 
 echo "--- 11. повторный stop идемпотентен ---"
 bash $PROJ/tool-sandbox --kill-session=e2e; rc=$?

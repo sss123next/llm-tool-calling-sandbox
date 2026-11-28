@@ -46,7 +46,13 @@
 #   --ro=PATH       Mount a path read-only (can be repeated)
 #   --config=PATH   Config file (default: ~/.config/tool-sandbox/config)
 #   --env=K=V       Set environment variable (can be repeated)
-#   --tmpfs=PATH    Mount tmpfs at PATH (default: /tmp, /var/tmp)
+#   --tmpfs=PATH    Mount tmpfs at PATH (extra to /tmp, /var/tmp)
+#   --shared-tmp    /tmp and /var/tmp are shared for the whole session, the way
+#                   its pid namespace is: files, sockets and dev-server scratch
+#                   written by one call are there for the next.  This is the
+#                   default with --session (empty dir per session, as ephemeral
+#                   as the pid ns); --private-tmp restores a fresh tmpfs per
+#                   call.  Without --session there is nothing to share with.
 #   --clean-env     Start with a clean environment (default: pass through selected vars)
 #   --no-default-ro  Don't mount default read-only paths
 #   --no-pool       Don't use shared pool (use per-call cgroup directly)
@@ -180,6 +186,8 @@ FORCE_DBUS=""
 SESSION=""
 KILL_SESSION=""
 PRINT_CGROUP_BASE=""
+# "" = auto (shared when there is a session), 1 = shared, 0 = private tmpfs
+SHARED_TMP=""
 
 # --- Config file ---
 # Location: --config=PATH > $TOOL_SANDBOX_CONFIG >
@@ -222,6 +230,11 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
       pids)     PIDS="$_val" ;;
       # env wins over the config file: it is the escape hatch of the moment
       cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
+      shared_tmp)  case "$_val" in
+                     1|true|yes|on)  SHARED_TMP="1" ;;
+                     0|false|no|off) SHARED_TMP="0" ;;
+                     *) echo "tool-sandbox: config: shared_tmp wants 0/1, got '$_val'" >&2 ;;
+                   esac ;;
       ro)       if [[ -e "$_val" ]]; then RO_MOUNTS+=("$_val"); fi ;;
       rw)       if [[ -d "$_val" ]]; then
                   RW_MOUNTS+=("$_val")
@@ -257,6 +270,8 @@ while [[ $# -gt 0 ]]; do
     --ro=*)         RO_MOUNTS+=("${1#*=}"); shift ;;
     --env=*)        ENV_VARS+=("${1#*=}"); shift ;;
     --tmpfs=*)      TMPFS_MOUNTS+=("${1#*=}"); shift ;;
+    --shared-tmp)   SHARED_TMP="1"; shift ;;
+    --private-tmp)  SHARED_TMP="0"; shift ;;
     --clean-env)    CLEAN_ENV="1"; shift ;;
     --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
     --no-pool)      NO_POOL="1"; shift ;;
@@ -269,6 +284,8 @@ while [[ $# -gt 0 ]]; do
       echo "                          survive between calls, shared ps; or env"
       echo "                          TOOL_SANDBOX_SESSION=NAME)"
       echo "  --kill-session=NAME     tear a session down (master + everything in its ns)"
+      echo "  --shared-tmp/--private-tmp  share /tmp and /var/tmp across the calls of a"
+      echo "                          session (default), or give every call a fresh tmpfs"
       echo "  --config=PATH           config file with limits (mem/cpu/pids) and extra"
       echo "                          ro/rw bind paths (default ~/.config/tool-sandbox/config)"
       echo "  --cgroup-base           print the cgroup subtree for this uid and exit"
@@ -326,8 +343,17 @@ fi
 
 # --- Session teardown request: stop master + its whole pid ns, then done ---
 if [[ -n "$KILL_SESSION" ]]; then
-  _sess_sock="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions/$KILL_SESSION.sock"
-  exec "$TS_EXEC" stop --socket="$_sess_sock"
+  _sess_dir="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions"
+  _sess_sock="$_sess_dir/$KILL_SESSION.sock"
+  _rc=0
+  "$TS_EXEC" stop --socket="$_sess_sock" || _rc=$?
+  # The session's shared /tmp dies with it (see --shared-tmp), otherwise a
+  # reused session name would inherit the previous run's scratch files.
+  rm -rf -- "$_sess_dir/$KILL_SESSION.tmp"
+  for _stale in "$_sess_dir/$KILL_SESSION.tmp.old-"*; do
+    if [[ -e "$_stale" ]]; then rm -rf -- "$_stale"; fi
+  done
+  exit "$_rc"
 fi
 
 if [[ $# -eq 0 ]]; then
@@ -525,8 +551,65 @@ BWRAP_ARGS+=(--proc /proc)
 # Minimal dev
 BWRAP_ARGS+=(--dev /dev)
 
-# --- Default writable work directories (must precede binds on top of them) ---
-BWRAP_ARGS+=(--tmpfs /tmp --tmpfs /var/tmp)
+# --- /tmp: shared for the session (default), or a private tmpfs per call ---
+# A session's /tmp is kept precisely because it is not per-call, so nothing
+# reclaims it when a wrapper dies with its scope and nobody calls
+# --kill-session.  The session that is starting now is the natural moment to
+# look around: a session whose master is gone is a session that will never
+# write to that directory again.
+_ts_sweep_stale_tmp() {
+  local _dir=$1 _d _pid _now _mtime
+  _now=$(date +%s)
+  for _d in "$_dir"/*.tmp "$_dir"/*.tmp.old-*; do
+    [[ -d "$_d" ]] || continue
+    # A session that came up moments ago may not have written its pidfile yet.
+    _mtime=$(stat -c %Y "$_d" 2>/dev/null || echo 0)
+    (( _now - _mtime < 120 )) && continue
+    # ts-exec keeps the master's pid in "<socket>.pid".
+    _pid=$(tr -dc '0-9' < "${_d%.tmp}.sock.pid" 2>/dev/null || true)
+    if [[ -z "$_pid" ]] || ! kill -0 "$_pid" 2>/dev/null; then
+      rm -rf -- "$_d"
+    fi
+  done
+}
+
+# With --session, /tmp follows the pid namespace: a dev server's socket, a
+# build's scratch, a pid file written by one call are there for the next one.
+# The storage is a directory under $XDG_RUNTIME_DIR (already tmpfs), so no
+# privileges are needed to share it; and it is as ephemeral as the master that
+# owns the pid namespace: a session whose master is gone starts with an empty
+# /tmp, and --kill-session takes it out with the rest.  It is NOT bounded by
+# the pool's memory.max -- like any tmpfs, it is bounded by /run/user/$UID.
+if [[ -z "$SHARED_TMP" ]]; then
+  if [[ -n "$SESSION" ]]; then SHARED_TMP="1"; else SHARED_TMP="0"; fi
+fi
+SESS_TMP=""
+if [[ "$SHARED_TMP" == "1" ]]; then
+  _sess_dir="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions"
+  if [[ -z "$SESSION" ]]; then
+    echo "tool-sandbox: shared /tmp needs --session: no session, private tmpfs" >&2
+  else
+    SESS_TMP="$_sess_dir/$SESSION.tmp"
+    if ! "$TS_EXEC" ping --socket="$_sess_dir/$SESSION.sock" 2>/dev/null; then
+      # No master: this session starts fresh.  Rename before deleting so a call
+      # that raced us keeps a working mount instead of losing files underneath.
+      _old="$SESS_TMP.old-$$"
+      if mv "$SESS_TMP" "$_old" 2>/dev/null; then rm -rf -- "$_old"; fi
+      _ts_sweep_stale_tmp "$_sess_dir"
+    fi
+    if mkdir -p "$SESS_TMP/var-tmp" 2>/dev/null; then
+      chmod 1777 "$SESS_TMP" "$SESS_TMP/var-tmp" 2>/dev/null || true
+    else
+      echo "tool-sandbox: cannot create $SESS_TMP: private tmpfs instead" >&2
+      SESS_TMP=""
+    fi
+  fi
+fi
+if [[ -n "$SESS_TMP" ]]; then
+  BWRAP_ARGS+=(--bind "$SESS_TMP" /tmp --bind "$SESS_TMP/var-tmp" /var/tmp)
+else
+  BWRAP_ARGS+=(--tmpfs /tmp --tmpfs /var/tmp)
+fi
 
 # Additional tmpfs
 for m in "${TMPFS_MOUNTS[@]}"; do
