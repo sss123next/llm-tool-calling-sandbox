@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # e2e: tool-sandbox --session=NAME (master = автозапуск, вложенный bwrap без pidns)
 PROJ=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 export TS_EXEC=${TS_EXEC:-/tmp/opencode/tsb/ts-exec}

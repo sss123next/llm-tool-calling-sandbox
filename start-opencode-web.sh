@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # Start opencode server with TWO-TIER resource limits:
 #   Wrapper: 2GB memory, 2 CPU cores (tight — only HTTP + LLM API calls)
 #   Tool calls: shared pool 16GB, 6 cores (via sandbox-shell → tool-sandbox/pool/)

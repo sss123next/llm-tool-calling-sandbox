@@ -221,6 +221,7 @@ not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
 | `start-opencode-web.sh` | Launch opencode with sandbox (sets `SHELL=sandbox-shell`, 2G scope) |
 | `start-qwen.sh` | Launch qwen with sandbox |
 | `start-dsh-web.sh` | Launch dsh with sandbox |
+| `LICENSE` | GPL-3.0-or-later (full text) |
 | `patches/qwen-code/` | Reference copies of downstream qwen-code patches (live versions in `~/nix/common_overlays`; see *Downstream patches*) |
 | `patches/dsh/` | Reference copies of downstream deepseek-harness patches (same) |
 | `README.md` | This file |
@@ -543,6 +544,16 @@ All 5 processes (`bwrap`, `stress-ng`, `stress-ng-vm` workers) were inside
 the leaf cgroup on the host side (`/proc/PID/cgroup`).  Sandbox exited 0
 despite allocating 1.4× the wrapper's memory limit.  CPU-side verification is
 in *Incident: compilers use 20% of one core*.
+
+## License
+
+GPL-3.0-or-later — see [`LICENSE`](LICENSE); every source file carries the
+matching `SPDX-License-Identifier` header.
+
+Exception: the `patches/` directory holds reference snapshots of downstream
+patches derived from upstream projects, which stay under their own licenses —
+qwen-code is Apache-2.0, deepseek-harness is MIT.  They are reproduced here
+for documentation only; the canonical copies live in `~/nix/common_overlays`.
 
 ## Author
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # Build ts-exec (static) and mirror it to an exec-capable location.
 # (/mnt/data is mounted noexec, so binaries cannot run from this dir.)
 set -e

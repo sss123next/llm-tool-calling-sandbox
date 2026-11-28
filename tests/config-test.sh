@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # Конфиг-матрица для tool-sandbox: лимиты + ro/rw whitelist
 PROJ=/mnt/data/sss/temp/opencode_misc_tasks/tool-sandbox
 TSB="bash $PROJ/tool-sandbox"

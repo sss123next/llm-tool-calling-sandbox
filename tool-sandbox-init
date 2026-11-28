@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # tool-sandbox-init — one-time setup of the tool-sandbox cgroup hierarchy
 #
 # Creates:

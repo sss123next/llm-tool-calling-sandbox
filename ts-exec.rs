@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+
 // ts-exec — session executor for tool-sandbox: one shared PID namespace per session.
 //
 // Modes:

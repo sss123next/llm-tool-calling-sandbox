@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+
 # Dev shell for building ts-exec (static, portable) on NixOS.
 #
 #   nix develop -f ts-exec-dev.nix --command \

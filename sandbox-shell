@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # sandbox-shell — sandbox-aware shell wrapper for LLM tool calls
 #
 # Mimics a standard shell interface (accepts -c "command" or script files)

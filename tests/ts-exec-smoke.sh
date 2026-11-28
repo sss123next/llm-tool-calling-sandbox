@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
 # smoke: ts-exec master/serve/run/gate с сессионным pidns+proc
 TE=${TE:-/tmp/opencode/tsb/ts-exec}
 M=/run/user/1000/ts-smoke
