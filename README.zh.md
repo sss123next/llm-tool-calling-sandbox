@@ -408,7 +408,7 @@ cgroup + bwrap，以及 `ts-exec` 会话）无需在代理侧改任何配置即�
 | 旧的 `ts-*` 叶子 cgroup 不断堆积 | 被强制 `kill -9` 的沙箱跳过了 EXIT trap | 对 `pool/` 下 `cgroup.procs` 为空的叶子执行 `rmdir`（它们是空的，不会丢东西） |
 | `pgrep -f` 找到并不存在的“进程” | 它匹配到了包装 shell（其 cmdline 含有该模式）；在 bwrap 内 `/proc/PID/cgroup` 读出来是 `/` | 改为主机侧读取叶子的 `cgroup.procs` |
 | `cannot create cgroup …/tool-sandbox/pool`，或者池存在但什么都没被限制 | 被委派的子树是按 **uid** 划分的（`user-<uid>.slice/user@<uid>.service`）；以为是固定路径，结果把某个用户的池建在另一个用户永远不会出现的地方——而且路径写错不算错误，只是“池不见了” | 由运行时的 uid 解析（`tool-sandbox --cgroup-base` 会显示；在 user namespace 内，外部 uid 取自 `uid_map`，因为那里 `id -u` 读到 0）。非标准 slice 请设置 `CGROUP_BASE` 或配置项 `cgroup_base` |
-| `/run/user/$UID` 被写满，或某会话的 `/tmp` 塞满了别人的临时文件 | 会话的共享 `/tmp` 就住在那里，并且按设计比单次调用更长寿；`mem`/`memory.max` 并不约束 tmpfs。用 `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp` 查看，用 `--kill-session` 拆除已死的会话（新启动的会话会清扫那些 master 已消失的目录） |
+| `/run/user/$UID` 被写满，或某会话的 `/tmp` 塞满了别人的临时文件 | 会话的共享 `/tmp` 就住在那里，并且按设计比单次调用更长寿；`mem`/`memory.max` 并不约束 tmpfs。 | 用 `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp` 查看，用 `--kill-session` 拆除已死的会话（新启动的会话会清扫那些 master 已消失的目录） |
 | 在带 **`--session`** 的 wrapper 里**每一次**工具调用都以 `bwrap: --setenv takes two arguments` 失败，而 read/write 工具照常工作 | bwrap 从未拿到完整的 argv：v2 之前的 `RUN` 载荷用 `\0\0` 分隔 argv，于是它在**第一个空元素处被静默截断**——而光秃秃的 `--env=K=` 恰好就是 `--setenv K ""`。每当 `OPENCODE_TERMINAL` 未设置时，`sandbox-shell` 都会发出 `--env=OPENCODE_TERMINAL=`，因此除 opencode（它会导出该变量）之外的任何启动器，都会在第一次调用就杀掉自己的会话 | `RUN` 载荷 v2 携带元素个数（见 `ts-exec.rs`）；客户端先用 `PING` 探测 master，然后要么使用旧编码，要么明确拒绝，且 `sandbox-shell` 不再转发空值。由旧二进制建立的会话必须重建：`tool-sandbox --kill-session=NAME` |
 
 诊断限流——沿祖先链走一遍并读出计数器：

@@ -1,0 +1,16 @@
+# One-shot user unit: (re)creates the tool-sandbox cgroup pool at login.
+# Enable with:
+#   systemctl --user enable --now tool-sandbox-init.service
+# (plus `loginctl enable-linger $USER` so the pool exists before any agent starts)
+[Unit]
+Description=tool-sandbox cgroup pool init
+Documentation=file:%h/git/llm-tool-calling-sandbox/README.md
+After=basic.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/bin/tool-sandbox-init
+
+[Install]
+WantedBy=default.target
