@@ -335,8 +335,6 @@ nothing.
 |---|---|---|
 | `qwen-code/qwen-code-shell-utils.patch` | `core/src/utils/shell-utils.ts` | `getShellConfiguration()` returns `$SHELL` → Shell tool runs under `sandbox-shell` |
 | `qwen-code/qwen-code-runtime-shell.patch` | `core/src/sandbox/runtime-shell.ts` | Same for the internal sandbox path (bwrap/Landlock), which hardcoded `/bin/bash` |
-| `qwen-code/qwen-code-web-shell-autorecap.patch` | `web-shell/client/App.tsx` | Unrelated to sandboxing: gates Web Shell auto-recap on `general.showSessionRecap` instead of the always-announced `session_recap` capability |
-| `qwen-code/retry-forever.patch` | (api client) | **Not wired** anywhere — orphan from an older rev (rpm-limit retries), kept for reference |
 | `dsh/dsh-bash-local.patch` | `shell/bash-local/src/index.ts` | `LocalBashExecutor` uses `$SHELL` instead of hardcoded `bash` |
 | `dsh/dsh-bash-sandbox.patch` | `shell/bash-sandbox/src/index.ts` | `SandboxBashExecutor.confine()` passes `$SHELL` through the sandbox argv |
 
