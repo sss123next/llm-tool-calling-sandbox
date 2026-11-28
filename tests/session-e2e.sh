@@ -7,8 +7,8 @@ PROJ=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 export TS_EXEC=${TS_EXEC:-/tmp/opencode/tsb/ts-exec}
 TSB="bash $PROJ/tool-sandbox"
 TS="$TSB --session=e2e"
-CG=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox
-W=/run/user/1000/e2e-w; rm -rf $W; mkdir -p $W
+CG=$($TSB --cgroup-base)
+W=${XDG_RUNTIME_DIR:-/tmp}/e2e-w; rm -rf $W; mkdir -p $W
 cd $W
 fail=0
 chk(){ local name=$1 want=$2 got=$3
@@ -18,7 +18,14 @@ echo "--- 1. база: cwd, вывод, uid файлов ---"
 out=$($TS --cwd=$W -- /bin/sh -c 'pwd; echo hello' 2>&1)
 chk "hello+cwd" "hello" "$out"
 $TS --cwd=$W -- /bin/sh -c 'touch marker' 2>/dev/null
-chk "файл от uid 1000" "1000" "$(stat -c %u $W/marker 2>&1)"
+# Внутри user namespace песочница пишет файлы от ВНУТРЕННЕГО uid (обычно 0) —
+# проверять здесь реальный uid можно только на голом хосте.
+read _inner _outer _rest < /proc/self/uid_map 2>/dev/null || { _inner=0; _outer=$(id -u); }
+if [[ "${_inner:-0}" != "${_outer:-0}" ]]; then
+  echo "  SKIP файлы от реального uid (userns inner=$_inner outer=$_outer)"
+else
+  chk "файл от реального uid $(id -u)" "$(id -u)" "$(stat -c %u $W/marker 2>&1)"
+fi
 
 echo "--- 2. демон живёт между вызовами и виден в ps ---"
 $TS --cwd=$W -- /bin/sh -c 'nohup sleep 611 >/dev/null 2>&1 & echo bg' >/dev/null 2>&1
@@ -65,15 +72,21 @@ echo "--- 7. leaf-cgroup: вызов в своём leaf под pool ---"
 $TS --cwd=$W -- /run/current-system/sw/bin/sleep 3 >/dev/null 2>&1 &
 P=$!; sleep 1
 found=0
-for d in "$CG"/pool/ts-* "$CG"/ts-*; do
-  [[ -f "$d/cgroup.procs" ]] || continue
-  n=$(grep -c . "$d/cgroup.procs" 2>/dev/null); n=${n:-0}
-  [[ $n -gt 0 ]] || continue
-  first=$(head -1 "$d/cgroup.procs")
-  comm=$(cat /proc/$first/comm 2>/dev/null)
-  case $comm in sleep|bwrap|sh|ts-exec) found=1; echo "  leaf $(basename $d): $n proc, старший=$comm";; esac
-done
-[[ $found == 1 ]] && echo "  OK   leaf содержит дерево вызова" || { echo "  FAIL leaf пуст/не найден"; fail=1; }
+if [[ -w "$CG/pool" ]]; then
+  for d in "$CG"/pool/ts-* "$CG"/ts-*; do
+    [[ -f "$d/cgroup.procs" ]] || continue
+    n=$(grep -c . "$d/cgroup.procs" 2>/dev/null); n=${n:-0}
+    [[ $n -gt 0 ]] || continue
+    first=$(head -1 "$d/cgroup.procs")
+    comm=$(cat /proc/$first/comm 2>/dev/null)
+    case $comm in sleep|bwrap|sh|ts-exec) found=1; echo "  leaf $(basename $d): $n proc, старший=$comm";; esac
+  done
+  [[ $found == 1 ]] && echo "  OK   leaf содержит дерево вызова" || { echo "  FAIL leaf пуст/не найден"; fail=1; }
+else
+  # cgroupfs пользователя сюда не примонтирован (песочница/контейнер): leaf
+  # создать нельзя, это не регрессия — проверка живёт на хосте.
+  echo "  SKIP leaf-cgroup: $CG/pool недоступен на запись"
+fi
 wait $P
 
 echo "--- 8. kill -9 группы клиента: цепочка добивает вызов ---"

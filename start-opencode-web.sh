@@ -9,10 +9,15 @@
 # TOOL_SANDBOX_SESSION: every tool call of THIS server instance runs inside
 # one shared pid namespace (dev servers survive between calls, shared `ps`).
 # Tear down: tool-sandbox --kill-session=<that name>
+_self="$(dirname "$(readlink -f "$0")")"
+# sandbox-shell: preferred is the installed copy in ~/bin — a git tree can sit
+# on a noexec mount, where a +x sibling still cannot be exec()ed.  Fallback:
+# the sibling next to this script (source-only checkout).
+_sb="$HOME/bin/sandbox-shell"; [ -x "$_sb" ] || _sb="$_self/sandbox-shell"
 SESS="oc-$$-$RANDOM"
 exec systemd-run --scope --user \
   -E MAX_TIMEOUT_RETRIES=65536 \
-  -E SHELL=/home/sss/bin/sandbox-shell \
+  -E SHELL="$_sb" \
   -E TOOL_SANDBOX_SESSION="$SESS" \
   -p MemoryLow=128M \
   -p MemoryMax=2G \

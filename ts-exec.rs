@@ -1105,21 +1105,31 @@ fn stop(sock: &str) -> ! {
     };
     let pid: c_int = txt.trim().parse().unwrap_or(0);
     if pid <= 0 {
+        eprintln!("stop: pidfile {pf} has no usable pid");
         exit(1);
     }
+    // Idempotent by contract: callers run `--kill-session` under `set -e`, and
+    // "already gone" is exactly what they asked for.  A master that ignored
+    // SIGTERM is worth a warning, not a failure.
     unsafe { kill(pid, 15) };
     for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
         if unsafe { kill(pid, 0) } < 0 {
+            let _ = fs::remove_file(&pf);
+            let _ = fs::remove_file(sock);
+            exit(0);
+        }
+    }
+    eprintln!("stop: master {pid} ignored SIGTERM, escalating to SIGKILL");
+    unsafe { kill(pid, 9) };
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        if unsafe { kill(pid, 0) } < 0 {
             break;
         }
     }
-    if unsafe { kill(pid, 0) } == 0 {
-        unsafe { kill(pid, 9) };
-        let _ = fs::remove_file(&pf);
-        let _ = fs::remove_file(sock);
-        exit(2);
-    }
+    let _ = fs::remove_file(&pf);
+    let _ = fs::remove_file(sock);
     exit(0);
 }
 

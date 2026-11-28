@@ -69,13 +69,13 @@ Two corollaries to remember:
 | File | Purpose |
 |---|---|
 | `tool-sandbox` | Core script: creates per-call leaf cgroup, repairs stray ancestor limits, builds bwrap args, executes sandboxed command |
-| `tool-sandbox-init` | One-time setup: creates hierarchy, sets pool limits, clears base limits, enables controllers |
+| `tool-sandbox-init` | One-time setup: creates hierarchy, sets pool limits, clears base limits, enables controllers (`--cgroup-base` prints the path it resolved) |
 | `tool-sandbox-init.service` | systemd user unit to run `tool-sandbox-init` at boot |
 | `sandbox-shell` | Shell wrapper that translates `SHELL` env var into `tool-sandbox` invocations |
 | `ts-exec.rs` | Single-file, zero-dependency Rust daemon: shared PID-ns per session. Build: `bash build.sh` (nix dev shell, plain `rustc`, static) |
 | `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`; static, portable binary) |
 | `flake.nix` / `ts-exec-pkg.nix` | Install ts-exec: `nix profile add .#ts-exec`, `nix develop`, and an overlay for NixOS (`overlays.default`, `x86_64-linux` only) |
-| `tests/` | `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh` |
+| `tests/` | `cgroup-base-test.sh`, `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh` |
 | `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Launch agents with sandbox + session (systemd scope, `SHELL=sandbox-shell`) |
 | `LICENSE` | GPL-3.0-or-later (full text) |
 | `patches/qwen-code/`, `patches/dsh/` | Reference copies of downstream agent patches (see *Downstream patches*) |
@@ -84,9 +84,11 @@ Two corollaries to remember:
 ## Deploy
 
 Prerequisites: Linux with **cgroup v2**, **bubblewrap**, **systemd --user**
-(`loginctl enable-linger $USER`).  The cgroup path hardcodes UID `1000`; if
-your UID differs, set `CGROUP_BASE` in `tool-sandbox` and
-`tool-sandbox-init` to the `user-$(id -u)` variant.
+(`loginctl enable-linger $USER`).  The cgroup subtree is resolved from the
+uid of whoever runs the script (`user.slice/user-UID.slice/user@UID.service`),
+so no UID is baked in: the same copy of the scripts works for any user, in a
+user unit or in a scope.  `tool-sandbox --cgroup-base` prints the resolved
+path; `CGROUP_BASE=…` (or config `cgroup_base = …`) overrides it.
 
 ```bash
 # 1. Install scripts (exec-capable filesystem)
@@ -134,9 +136,14 @@ explicitly with `--override-input nixpkgs <ref>`.  The package is
 `x86_64-linux` only, because `ts-exec.rs` declares its FFI (syscall numbers
 included) by hand.
 
-Verify: `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/tool-sandbox/pool/memory.max`
-should read `17179869184`, and the parent `tool-sandbox/cpu.max` must read
-`max 100000` (unlimited).
+Verify (the pool lives wherever *this* uid's systemd delegation is —
+`--cgroup-base` is what the scripts themselves resolve):
+
+```bash
+cg=$(bash ~/bin/tool-sandbox --cgroup-base)   # /sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service/tool-sandbox
+cat "$cg/pool/memory.max"   # 17179869184
+cat "$cg/cpu.max"           # max 100000  (the base node stays unlimited)
+```
 
 The `start-*.sh` scripts are thin `systemd-run --scope` wrappers that set
 tier-1 limits, export `SHELL=sandbox-shell`, and export a unique
@@ -187,6 +194,7 @@ you and not group/world-writable.
 | `mem_high` | no | Per-call `memory.high` (soft throttle before the hard cap) |
 | `cpu` | no | Per-call CPU: cores (`2`), percent (`150%`), or raw `"200000 100000"` µs |
 | `pids` | no | Per-call max process count |
+| `cgroup_base` | no | Cgroup subtree to use (default: auto-detected for the uid) |
 | `ro` | yes | Extra read-only bind inside the sandbox |
 | `rw` | yes | Extra read-write bind inside the sandbox |
 
@@ -225,6 +233,13 @@ Tests: `bash tests/config-test.sh`.
 
 ### Environment variables
 
+Read by `tool-sandbox` / `tool-sandbox-init`:
+
+| Variable | Default | Description |
+|---|---|---|
+| `CGROUP_BASE` | auto-detected | Cgroup subtree to use; wins over the config's `cgroup_base`. Detection order: own path under `user@UID.service` → real uid (`uid_map` outside a namespace, its **outer** uid inside one, where `id -u` is 0) → `XDG_RUNTIME_DIR` |
+| `TOOL_SANDBOX_PROC` | `/proc` | Where to read `self/cgroup` and `self/uid_map` from (test hook for the host-only branches) |
+
 Read by `sandbox-shell` (set them before launching the wrapper):
 
 | Variable | Default | Description |
@@ -252,8 +267,9 @@ Read by `sandbox-shell` (set them before launching the wrapper):
 `tool-sandbox [options] -- command …`:
 `--mem=`, `--mem-high=`, `--pids=`, `--cpu=` (limit overrides), `--cwd=DIR`,
 `--name=NAME` (leaf cgroup name), `--config=PATH`, `--env=K=V` (repeatable),
-`--no-x11`, `--session=NAME`, `--kill-session=NAME`.  `tool-sandbox --help`
-prints the full list.
+`--no-x11`, `--session=NAME`, `--kill-session=NAME`, `--cgroup-base` (print
+the resolved cgroup subtree and exit; `--cgroup-base=PATH` sets it).
+`tool-sandbox --help` prints the full list.
 
 ### Pool limits
 
@@ -396,6 +412,7 @@ mitigated by design:
 | Builds use `make -j1` or all 64 cores | Missing cgroup visibility inside bwrap | Exported `OMP_NUM_THREADS` fixes `-j$(nproc)`; `SANDBOX_SHELL_NO_CPU_ENV=1` to opt out |
 | Old `ts-*` leaf cgroups pile up | Forced `kill -9` of a sandbox skipped the EXIT trap | `rmdir` leaves with empty `cgroup.procs` under `pool/` (they are empty; nothing to lose) |
 | `pgrep -f` finds "processes" that don't exist | It matches the wrapper shell whose cmdline contains the pattern; inside bwrap `/proc/PID/cgroup` reads `/` | Read the leaf's `cgroup.procs` from the host side instead |
+| `cannot create cgroup …/tool-sandbox/pool`, or the pool exists but nothing is limited | The delegated subtree is per-**uid** (`user-<uid>.slice/user@<uid>.service`); assuming a fixed one put one user's pool where another user's never is — and a wrong path is not an error, just a missing pool | Resolved from the running uid (`tool-sandbox --cgroup-base` shows it; inside a user namespace the outer uid comes from `uid_map`, since `id -u` reads 0 there). Set `CGROUP_BASE` or config `cgroup_base` for a non-standard slice |
 | In a `--session` wrapper **every** tool call dies with `bwrap: --setenv takes two arguments`, while read/write tools keep working | bwrap never got its whole argv: the pre-v2 `RUN` payload delimited argv with `\0\0`, so it was **silently truncated at the first empty element** — and a bare `--env=K=` is exactly `--setenv K ""`. `sandbox-shell` sent `--env=OPENCODE_TERMINAL=` whenever that variable was unset, so any launcher other than opencode (which exports it) killed its own session at the first call | `RUN` payload v2 carries element counts (see `ts-exec.rs`); the client probes the master with `PING` and either uses the legacy encoding or refuses loudly, and `sandbox-shell` no longer forwards empty values. Sessions started by an old binary must be recreated: `tool-sandbox --kill-session=NAME` |
 
 Diagnosing throttling — walk the ancestor chain and read the counters:

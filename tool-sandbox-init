@@ -9,14 +9,47 @@
 #   tool-sandbox/pool/   — persistent shared pool for all tool calls
 #                          memory.max=16G, cpu.max=6 cores, pids.max=4096
 #
-# Tunables (env): POOL_MEM_BYTES, POOL_CORES, POOL_PIDS
+# Tunables (env): POOL_MEM_BYTES, POOL_CORES, POOL_PIDS, CGROUP_BASE
+#
+# The cgroup base is resolved for the current user (user-<uid>.slice/
+# user@<uid>.service); `tool-sandbox-init --cgroup-base` prints it and does
+# nothing else.  Set CGROUP_BASE when the slice is somewhere else.
 #
 # Run once after system boot (or via tool-sandbox-init.service).
 # Safe to run multiple times (idempotent).
 set -euo pipefail
 
-CGROUP_BASE="/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox"
+# The subtree systemd delegates to *this* user, e.g.
+#   /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox
+# Asked from tool-sandbox rather than recomputed here: setup and runtime must
+# agree to the byte, and the uid detection lives in one place (see
+# _ts_cgroup_base there — `id -u` alone is wrong inside a user namespace).
+# Override with CGROUP_BASE=PATH.
+PRINT_CGROUP_BASE=""
+CGROUP_BASE="${CGROUP_BASE:-}"
+[[ "${1:-}" == "--cgroup-base" ]] && PRINT_CGROUP_BASE=1
+
+if [[ -z "${CGROUP_BASE:-}" ]]; then
+  _dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  for _cand in "$_dir/tool-sandbox" "$(command -v tool-sandbox 2>/dev/null || true)"; do
+    [[ -n "$_cand" && -r "$_cand" ]] || continue
+    if CGROUP_BASE="$(bash "$_cand" --cgroup-base 2>/dev/null)" && [[ -n "$CGROUP_BASE" ]]; then
+      break
+    fi
+    CGROUP_BASE=""
+  done
+  if [[ -z "$CGROUP_BASE" ]]; then
+    echo "tool-sandbox-init: cannot resolve the cgroup base (no tool-sandbox next to me);" >&2
+    echo "tool-sandbox-init:   install it, or set CGROUP_BASE=/sys/fs/cgroup/user.slice/user-\$(id -u).slice/user@\$(id -u).service/tool-sandbox" >&2
+    exit 1
+  fi
+fi
 CGROUP_POOL="${CGROUP_BASE}/pool"
+
+if [[ -n "$PRINT_CGROUP_BASE" ]]; then
+  echo "$CGROUP_BASE"
+  exit 0
+fi
 
 POOL_MEM_BYTES="${POOL_MEM_BYTES:-17179869184}"   # 16 GiB
 POOL_CORES="${POOL_CORES:-6}"
@@ -24,7 +57,12 @@ POOL_PIDS="${POOL_PIDS:-4096}"
 
 # --- Base cgroup ---
 if [[ ! -d "$CGROUP_BASE" ]]; then
-  mkdir -p "$CGROUP_BASE"
+  if ! mkdir -p "$CGROUP_BASE" 2>/dev/null; then
+    echo "tool-sandbox-init: cannot create $CGROUP_BASE" >&2
+    echo "tool-sandbox-init:   is there a systemd user slice for uid $(id -u)? (loginctl enable-linger)" >&2
+    echo "tool-sandbox-init:   inside a sandbox the cgroup fs is not writable at all; run this on the host" >&2
+    exit 1
+  fi
   echo "Created $CGROUP_BASE"
 fi
 

@@ -3,10 +3,15 @@
 # SPDX-FileCopyrightText: 2026 the tool-sandbox authors
 #
 # Конфиг-матрица для tool-sandbox: лимиты + ro/rw whitelist
-PROJ=/mnt/data/sss/temp/opencode_misc_tasks/tool-sandbox
+PROJ=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 TSB="bash $PROJ/tool-sandbox"
-CG=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox/pool
-W=/run/user/1000/tsconf; rm -rf $W; mkdir -p $W/rwd $W/rod; echo data > $W/rod/f
+CG=$($TSB --cgroup-base)/pool
+W=${XDG_RUNTIME_DIR:-/tmp}/tsconf; rm -rf $W; mkdir -p $W/rwd $W/rod; echo data > $W/rod/f
+# фикстура для проверки, что `~`/`$HOME` в конфиге раскрываются и путь реально
+# примонтирован: свой HOME, а не настоящий (тот может чего-то не содержать, а
+# песочница вообще видит только часть ~/.config)
+mkdir -p $W/home/.config/tool-sandbox
+echo '# fixture' > $W/home/.config/tool-sandbox/config
 CFG=$W/cfg
 cat > "$CFG" <<EOF
 mem = 200M          # inline comment
@@ -45,7 +50,7 @@ echo "--- 4. предупреждения: отсутствующий rw, unknow
 err=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c : 2>&1)
 chk "warn про nonexistent" "nonexistent-xyz" "$err"
 chk "warn про bogus" "unknown key" "$err"
-out=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c "test -r \$HOME/.config/tool-sandbox/config && echo RO-EXPAND" 2>/dev/null)
+out=$(HOME=$W/home $TSB --config=$CFG --cwd=$W -- /bin/sh -c "test -r \$HOME/.config/tool-sandbox/config && echo RO-EXPAND" 2>/dev/null)
 chk "ro=\$HOME/.config примонтирован" "RO-EXPAND" "$out"
 
 echo "--- 5. без конфига — поведение как раньше ---"

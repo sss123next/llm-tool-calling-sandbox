@@ -50,21 +50,69 @@
 #   --clean-env     Start with a clean environment (default: pass through selected vars)
 #   --no-default-ro  Don't mount default read-only paths
 #   --no-pool       Don't use shared pool (use per-call cgroup directly)
+#   --cgroup-base   Print the cgroup subtree resolved for the current user and
+#                   exit (no sandbox is run).  Cgroup base is auto-detected
+#                   from the uid; `--cgroup-base=PATH` (or $CGROUP_BASE, or
+#                   config `cgroup_base = PATH`) sets it explicitly.
 #
 set -euo pipefail
 
-# --- Default PATH for NixOS ---
-DEFAULT_PATH="/home/sss/bin:/run/current-system/sw/bin:/run/wrappers/bin:/home/sss/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/nix/profile/bin:/bin:/usr/bin"
+# --- Default PATH for NixOS, for whoever runs this ---
+# HOME, not a hardcoded home: the same copy of the script has to work for any
+# user (the cgroup subtree below is resolved from the uid for the same reason).
+: "${HOME:=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"
+DEFAULT_PATH="$HOME/bin:/run/current-system/sw/bin:/run/wrappers/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/nix/profile/bin:/bin:/usr/bin"
 export PATH="${PATH:-$DEFAULT_PATH}:$DEFAULT_PATH"
 
 # --- Constants ---
-CGROUP_BASE="/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox"
-CGROUP_POOL="${CGROUP_BASE}/pool"
+# The subtree systemd delegates to *this* user:
+#   /sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service/tool-sandbox
+# UID used to be hardcoded as 1000, which made every other user edit two
+# scripts — and a wrong UID is not an error, it is a silently missing pool.
+# Resolved from, in order of trust:
+#   1. $CGROUP_BASE / config `cgroup_base` — explicit always wins
+#   2. our own cgroup path: a user unit or scope already lives under
+#      user@UID.service, which is precisely the delegated subtree
+#   3. the *real* uid: `id -u` is a lie inside a bwrap user namespace (0
+#      there), while uid_map names who we are outside it ("0 1000 1" -> 1000)
+#   4. $XDG_RUNTIME_DIR=/run/user/UID, which survives the sandbox when
+#      /proc/self/cgroup has been reduced to a cgroup-namespace "/"
+_ts_cgroup_base() {
+  local self uid inner outer n re
+  # TOOL_SANDBOX_PROC is a test hook: point it at a directory shaped like
+  # /proc to exercise the host branches from inside a sandbox.
+  local proc="${TOOL_SANDBOX_PROC:-/proc}"
+  if [[ -r "$proc/self/cgroup" ]]; then
+    self="$(awk -F: '$1=="0"{print $3; exit}' "$proc/self/cgroup")"
+    re='/user\.slice/user-([0-9]+)\.slice/user@([0-9]+)\.service'
+    if [[ "$self" =~ $re ]]; then
+      printf '%s/user.slice/user-%s.slice/user@%s.service/tool-sandbox\n' \
+        "/sys/fs/cgroup${self%%/user.slice/*}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      return
+    fi
+  fi
+  if [[ -r "$proc/self/uid_map" ]] && read -r inner outer n _ < "$proc/self/uid_map"; then
+    # identity mapping over the whole range = the host, not a namespace
+    if (( inner != 0 || outer != 0 || n < 4294900000 )); then uid="$outer"
+    else uid="$(id -u)"; fi
+  else
+    uid="${XDG_RUNTIME_DIR##*/}"
+    [[ "$uid" =~ ^[0-9]+$ ]] || uid="$(id -u)"
+  fi
+  # `sudo -u someone` keeps the invoker's XDG_RUNTIME_DIR: say which of the
+  # two we followed instead of building a path for somebody else's session.
+  if [[ "${XDG_RUNTIME_DIR:-}" == /run/user/* && "${XDG_RUNTIME_DIR##*/}" != "$uid" ]]; then
+    echo "tool-sandbox: XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR (uid ${XDG_RUNTIME_DIR##*/}) != my uid $uid; using $uid (set CGROUP_BASE to override)" >&2
+  fi
+  printf '/sys/fs/cgroup/user.slice/user-%s.slice/user@%s.service/tool-sandbox\n' "$uid" "$uid"
+}
+# empty = detect at first use (after the config file has been read)
+CGROUP_BASE="${CGROUP_BASE:-}"
 
 # Find bwrap
 BWRAP=""
 for try in "$(command -v bwrap 2>/dev/null || true)" \
-           "/home/sss/.nix-profile/bin/bwrap" \
+           "$HOME/.nix-profile/bin/bwrap" \
            "/run/current-system/sw/bin/bwrap"; do
   if [[ -n "$try" ]] && [[ -x "$try" ]]; then
     BWRAP="$try"
@@ -131,6 +179,7 @@ FORCE_GPU=""
 FORCE_DBUS=""
 SESSION=""
 KILL_SESSION=""
+PRINT_CGROUP_BASE=""
 
 # --- Config file ---
 # Location: --config=PATH > $TOOL_SANDBOX_CONFIG >
@@ -171,6 +220,8 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
       mem_high) MEM_HIGH="$_val" ;;
       cpu)      CPU="$_val" ;;
       pids)     PIDS="$_val" ;;
+      # env wins over the config file: it is the escape hatch of the moment
+      cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
       ro)       if [[ -e "$_val" ]]; then RO_MOUNTS+=("$_val"); fi ;;
       rw)       if [[ -d "$_val" ]]; then
                   RW_MOUNTS+=("$_val")
@@ -209,6 +260,8 @@ while [[ $# -gt 0 ]]; do
     --clean-env)    CLEAN_ENV="1"; shift ;;
     --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
     --no-pool)      NO_POOL="1"; shift ;;
+    --cgroup-base=*) CGROUP_BASE="${1#*=}"; shift ;;
+    --cgroup-base)  PRINT_CGROUP_BASE="1"; shift ;;
     --)             shift; break ;;
     -h|--help)
       echo "Usage: tool-sandbox [options] -- command [args...]"
@@ -218,6 +271,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --kill-session=NAME     tear a session down (master + everything in its ns)"
       echo "  --config=PATH           config file with limits (mem/cpu/pids) and extra"
       echo "                          ro/rw bind paths (default ~/.config/tool-sandbox/config)"
+      echo "  --cgroup-base           print the cgroup subtree for this uid and exit"
+      echo "                          (override: CGROUP_BASE, config cgroup_base)"
       echo "See source for all options."
       exit 0
       ;;
@@ -226,6 +281,21 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# --- Resolve the cgroup subtree (env/config may have set CGROUP_BASE) ---
+_resolve_cgroup_base() {
+  [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$(_ts_cgroup_base)"
+  CGROUP_BASE="${CGROUP_BASE%/}"
+  CGROUP_POOL="${CGROUP_BASE}/pool"
+}
+
+# Introspection: which path, for which uid.  tool-sandbox-init asks for the
+# same answer, so setup and runtime cannot disagree.
+if [[ -n "$PRINT_CGROUP_BASE" ]]; then
+  _resolve_cgroup_base
+  echo "$CGROUP_BASE"
+  exit 0
+fi
 
 # ts-exec binary lookup: TS_EXEC env override > next to this script >
 # $PATH (nix profile installs it into llm-tools) > build mirror for the
@@ -238,7 +308,7 @@ _tsx_usable() {
 }
 _TS_EXEC_DEFAULT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/ts-exec"
 if ! _tsx_usable "$_TS_EXEC_DEFAULT"; then
-  _tsx_from_path="$(command -v ts-exec 2>/dev/null)"
+  _tsx_from_path="$(command -v ts-exec 2>/dev/null || true)"
   if [[ -n "$_tsx_from_path" ]] && _tsx_usable "$_tsx_from_path"; then
     _TS_EXEC_DEFAULT="$_tsx_from_path"
   else
@@ -290,15 +360,23 @@ elif [[ "$FORCE_AUDIO" == "1" ]] || [[ "$HAS_PULSE" == "1" ]]; then
 fi
 
 # --- Setup cgroup ---
+_resolve_cgroup_base
+_ensure_cgroup() { # $1 = dir; a readable failure beats a silent wrong-uid path
+  [[ -d "$1" ]] && return 0
+  mkdir -p "$1" 2>/dev/null && return 0
+  echo "tool-sandbox: cannot create cgroup $1" >&2
+  echo "tool-sandbox:   uid detected from /proc/self/cgroup, uid_map or XDG_RUNTIME_DIR;" >&2
+  echo "tool-sandbox:   if this machine's user slice is elsewhere, set CGROUP_BASE" >&2
+  echo "tool-sandbox:   (see: tool-sandbox --cgroup-base)" >&2
+  exit 1
+}
 if [[ -z "$NO_POOL" ]]; then
   PARENT_CG="$CGROUP_POOL"
-  if [[ ! -d "$PARENT_CG" ]]; then
-    mkdir -p "$PARENT_CG"
-  fi
+  _ensure_cgroup "$PARENT_CG"
 else
   PARENT_CG="$CGROUP_BASE"
   if [[ ! -d "$PARENT_CG" ]]; then
-    mkdir -p "$PARENT_CG"
+    _ensure_cgroup "$PARENT_CG"
     for ctrl in cpuset cpu io memory pids; do
       echo "+$ctrl" > "$PARENT_CG/cgroup.subtree_control" 2>/dev/null || true
     done

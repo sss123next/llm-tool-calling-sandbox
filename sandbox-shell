@@ -37,15 +37,24 @@
 #
 set -euo pipefail
 
-# Ensure PATH includes tool-sandbox location
-export PATH="/home/sss/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
+# Ensure PATH includes the tool-sandbox location.  It is installed next to
+# this script, normally in the user's ~/bin — so HOME, not a hardcoded home.
+: "${HOME:=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"
+export PATH="$HOME/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
+
+# каталог, где лежит сам sandbox-shell (tool-sandbox ставится рядом)
+_ts_selfdir() { dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo .)"; }
 
 REAL_SHELL="${SANDBOX_SHELL_REAL:-/run/current-system/sw/bin/bash}"
+# `|| true` is load-bearing: under `set -e` a failing `command -v` in an
+# assignment kills the script, which would make the fallback below unreachable
+# in exactly the case it exists for (tool-sandbox not on $PATH).
 TOOL_SANDBOX="${SANDBOX_SHELL_TS:-}"
-[[ -n "$TOOL_SANDBOX" ]] || TOOL_SANDBOX="$(command -v tool-sandbox)"
+[[ -n "$TOOL_SANDBOX" ]] || TOOL_SANDBOX="$(command -v tool-sandbox 2>/dev/null || true)"
 
 if [[ -z "$TOOL_SANDBOX" ]]; then
-  for try in /home/sss/bin/tool-sandbox /run/current-system/sw/bin/tool-sandbox; do
+  for try in "$HOME/bin/tool-sandbox" "$(_ts_selfdir)/tool-sandbox" \
+             /run/current-system/sw/bin/tool-sandbox; do
     if [[ -x "$try" ]]; then
       TOOL_SANDBOX="$try"
       break

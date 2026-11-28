@@ -4,7 +4,7 @@
 #
 # smoke: ts-exec master/serve/run/gate с сессионным pidns+proc
 TE=${TE:-/tmp/opencode/tsb/ts-exec}
-M=/run/user/1000/ts-smoke
+M=${XDG_RUNTIME_DIR:-/tmp}/ts-smoke
 rm -rf $M; mkdir -p $M; S=$M/s0.sock
 NBW=$(command -v bwrap)
 # ровно набор флагов tool-sandbox (session-режим: без --unshare-pid, без --unshare-user)
