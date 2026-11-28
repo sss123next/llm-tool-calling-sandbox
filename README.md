@@ -473,3 +473,7 @@ Created for LLM tool-call isolation on NixOS.
 tests and the reference patch copies — was generated entirely by Qwen and
 DeepSeek models** (via the author's agent harness); no line was written by
 hand.
+
+## Acknowledgements
+
+Thanks to «Смаке» and «Трастпонт» for the provided computational resources.
