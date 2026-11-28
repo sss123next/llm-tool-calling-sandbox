@@ -191,7 +191,7 @@ SHARED_TMP=""
 
 # --- Config file ---
 # Location: --config=PATH > $TOOL_SANDBOX_CONFIG >
-#   ${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config  (empty env var disables).
+#   ${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config  (empty env var disables).
 # Format: "key = value" lines, comments start with '#' or ';' (inline: after a
 # space). Paths support ~ and $VAR expansion (the value goes through eval, so
 # the file must be owned by you — it is trusted input).

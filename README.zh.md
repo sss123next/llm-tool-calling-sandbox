@@ -162,7 +162,7 @@ systemd-run --scope --user \
 
 1. `--config=PATH`
 2. `$TOOL_SANDBOX_CONFIG`（*空*值会彻底禁用配置文件）
-3. `${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config`
+3. `${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config`
 
 配置文件在**每次**工具调用时都会重新读取，因此修改在下一次调用即生效，无需
 重启代理。

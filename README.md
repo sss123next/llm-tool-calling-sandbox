@@ -172,7 +172,7 @@ Location, first match wins:
 
 1. `--config=PATH`
 2. `$TOOL_SANDBOX_CONFIG` (an *empty* value disables the config file entirely)
-3. `${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config`
+3. `${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config`
 
 The file is re-read on **every tool call**, so edits apply to the next call
 with no agent restart.

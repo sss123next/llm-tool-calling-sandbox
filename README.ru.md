@@ -175,7 +175,7 @@ systemd-run --scope --user \
 
 1. `--config=PATH`
 2. `$TOOL_SANDBOX_CONFIG` (*пустое* значение полностью отключает конфиг)
-3. `${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config`
+3. `${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config`
 
 Файл перечитывается на **каждом** tool-вызове, так что правки действуют со
 следующего вызова без перезапуска агента.
