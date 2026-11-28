@@ -41,6 +41,7 @@
 #   --kill-session=NAME  Stop the session master (kills the whole session ns)
 #   --rw=PATH       Mount a path read-write (can be repeated)
 #   --ro=PATH       Mount a path read-only (can be repeated)
+#   --config=PATH   Config file (default: ~/.config/tool-sandbox/config)
 #   --env=K=V       Set environment variable (can be repeated)
 #   --tmpfs=PATH    Mount tmpfs at PATH (default: /tmp, /var/tmp)
 #   --clean-env     Start with a clean environment (default: pass through selected vars)
@@ -128,8 +129,59 @@ FORCE_DBUS=""
 SESSION=""
 KILL_SESSION=""
 
+# --- Config file ---
+# Location: --config=PATH > $TOOL_SANDBOX_CONFIG >
+#   ${XDG_CONFIG_HOME:-~/.config}/tool-sandbox/config  (empty env var disables).
+# Format: "key = value" lines, comments start with '#' or ';' (inline: after a
+# space). Paths support ~ and $VAR expansion (the value goes through eval, so
+# the file must be owned by you — it is trusted input).
+# Keys: mem, mem_high, cpu, pids — per-call limits (same syntax as flags;
+#       CLI flags win); ro, rw — extra bind paths, repeatable, missing ones
+#       are skipped (whitelist semantics: bind whatever exists).
+# Unknown keys are reported on stderr.
+_cfg_pre=""
+for _a in "$@"; do
+  case "$_a" in --config=*) _cfg_pre="${_a#*=}" ;; esac
+done
+if [[ -n "$_cfg_pre" ]]; then
+  CONFIG_FILE="$_cfg_pre"
+elif [[ -n "${TOOL_SANDBOX_CONFIG+x}" ]]; then
+  CONFIG_FILE="$TOOL_SANDBOX_CONFIG"
+else
+  CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config"
+fi
+
+if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
+  while IFS= read -r _line || [[ -n "${_line:-}" ]]; do
+    [[ "$_line" =~ ^[[:space:]]*[#\;] ]] && continue
+    _line="${_line%%[[:space:]][#\;]*}"                 # strip inline comment
+    _line="${_line#"${_line%%[![:space:]]*}"}"          # ltrim
+    _line="${_line%"${_line##*[![:space:]]}"}"          # rtrim
+    [[ -z "$_line" || "$_line" != *=* ]] && continue
+    _key="${_line%%=*}"; _val="${_line#*=}"
+    _key="${_key%"${_key##*[![:space:]]}"}"
+    _val="${_val#"${_val%%[![:space:]]*}"}"
+    _val="${_val/#\~/$HOME}"
+    _val="$(eval printf '%s' "\"$_val\"" 2>/dev/null || printf '%s' "$_val")"
+    case "$_key" in
+      mem)      MEM="$_val" ;;
+      mem_high) MEM_HIGH="$_val" ;;
+      cpu)      CPU="$_val" ;;
+      pids)     PIDS="$_val" ;;
+      ro)       if [[ -e "$_val" ]]; then RO_MOUNTS+=("$_val"); fi ;;
+      rw)       if [[ -d "$_val" ]]; then
+                  RW_MOUNTS+=("$_val")
+                else
+                  echo "tool-sandbox: config rw path missing, skipped: $_val" >&2
+                fi ;;
+      *)        echo "tool-sandbox: config: unknown key '$_key'" >&2 ;;
+    esac
+  done < "$CONFIG_FILE"
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --config=*)     shift ;;  # consumed by the config loader above
     --mem=*)        MEM="${1#*=}"; shift ;;
     --mem-high=*)   MEM_HIGH="${1#*=}"; shift ;;
     --pids=*)       PIDS="${1#*=}"; shift ;;
@@ -161,6 +213,8 @@ while [[ $# -gt 0 ]]; do
       echo "                          survive between calls, shared ps; or env"
       echo "                          TOOL_SANDBOX_SESSION=NAME)"
       echo "  --kill-session=NAME     tear a session down (master + everything in its ns)"
+      echo "  --config=PATH           config file with limits (mem/cpu/pids) and extra"
+      echo "                          ro/rw bind paths (default ~/.config/tool-sandbox/config)"
       echo "See source for all options."
       exit 0
       ;;
@@ -479,21 +533,28 @@ if [[ -z "$NO_DEFAULT_RO" ]]; then
   fi
 fi
 
-# User RO binds
-for p in "${RO_MOUNTS[@]}"; do
-  BWRAP_ARGS+=(--ro-bind "$p" "$p")
-done
-
-# User RW binds
-for p in "${RW_MOUNTS[@]}"; do
-  BWRAP_ARGS+=(--bind "$p" "$p")
-done
-
-# Working directory
+# User RO/RW binds + working directory. bwrap applies mounts in argument
+# order (it does not depth-sort them), so everything is emitted PARENT-FIRST:
+# an rw cwd that shadows a read-only subdir (or vice versa) then behaves
+# like a fresh terminal mount, not an accident of flag order.
 CWD="${CWD:-$PWD}"
-if [[ -d "$CWD" ]]; then
-  BWRAP_ARGS+=(--bind "$CWD" "$CWD")
-fi
+declare -a _BIND_ORDER=()
+_bind_add() {  # depth, kind(0=rw,1=ro), path
+  local d
+  d="$(printf '%s' "$3" | awk -F/ '{print NF}')"
+  _BIND_ORDER+=("$(printf '%03d\t%s\t%s' "$d" "$2" "$3")")
+}
+if [[ -d "$CWD" ]]; then _bind_add "" 0 "$CWD"; fi
+for p in "${RW_MOUNTS[@]}"; do _bind_add "" 0 "$p"; done
+for p in "${RO_MOUNTS[@]}"; do _bind_add "" 1 "$p"; done
+while IFS=$'\t' read -r _d _k _p; do
+  [[ -n "$_p" ]] || continue
+  if [[ "$_k" == "0" ]]; then
+    BWRAP_ARGS+=(--bind "$_p" "$_p")
+  else
+    BWRAP_ARGS+=(--ro-bind "$_p" "$_p")
+  fi
+done < <(printf '%s\n' "${_BIND_ORDER[@]}" | LC_ALL=C sort -t$'\t' -k1,1 -k2,2)
 BWRAP_ARGS+=(--chdir "$CWD")
 
 # Environment

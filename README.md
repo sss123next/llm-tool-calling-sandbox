@@ -317,6 +317,27 @@ Set environment variables before launching the wrapper:
 | `SANDBOX_SHELL_TS` | search `$PATH`, `~/bin` | Explicit path to the `tool-sandbox` script |
 | `TOOL_SANDBOX_SESSION` | empty | Session name: run every call in a shared PID ns (same as `--session=`) |
 
+### Configuration file
+
+`~/.config/tool-sandbox/config` (override: `--config=PATH`,
+`TOOL_SANDBOX_CONFIG=...`; empty env var disables). `key = value` lines,
+`#`/`;` comments (inline after a space), paths expand `~` and `$VAR`
+(trusted file — values go through shell expansion). CLI flags always win.
+
+```ini
+mem = 2G              # per-call memory cap (default: inherit pool)
+mem_high = 1G         # memory.high
+cpu = 2               # cores, or "150%", or raw "200000 100000"
+pids = 256
+ro = /usr/share/zoneinfo   # extra read-only binds (repeatable)
+rw = $HOME/projects        # extra read-write binds (repeatable)
+```
+
+Missing `ro` paths are skipped silently; missing `rw` directories warn on
+stderr. All user/cwd binds are emitted parent-first, so a read-only
+whitelist entry *inside* the (rw) working directory stays read-only.
+Tests: `tests/config-test.sh`.
+
 ### Pool limits
 
 Edit `tool-sandbox-init` / its env (`POOL_MEM_BYTES`, `POOL_CORES`,

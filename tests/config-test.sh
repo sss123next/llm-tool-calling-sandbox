@@ -1,0 +1,66 @@
+#!/bin/bash
+# Конфиг-матрица для tool-sandbox: лимиты + ro/rw whitelist
+PROJ=/mnt/data/sss/temp/opencode_misc_tasks/tool-sandbox
+TSB="bash $PROJ/tool-sandbox"
+CG=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/tool-sandbox/pool
+W=/run/user/1000/tsconf; rm -rf $W; mkdir -p $W/rwd $W/rod; echo data > $W/rod/f
+CFG=$W/cfg
+cat > "$CFG" <<EOF
+mem = 200M          # inline comment
+cpu = 1
+ro = $W/rod
+rw = $W/rwd
+rw = $HOME/projects
+rw = $W/nonexistent-xyz
+bogus = 1
+EOF
+printf 'ro = $HOME/.config\n' >> "$CFG"   # literal $HOME — parser must expand
+fail=0
+chk(){ local n=$1 w=$2 g=$3; if [[ "$g" == *"$w"* ]]; then echo "  OK   $n"; else echo "  FAIL $n: want[$w] got[$g]"; fail=1; fi; }
+
+echo "--- 1. лимиты из конфига (без флагов) ---"
+$TSB --config=$CFG --name=c1 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "memory.max=200M" "209715200" "$(cat $CG/c1/memory.max 2>&1)"
+chk "cpu.max=1 core" "100000 100000" "$(cat $CG/c1/cpu.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 2. CLI перебивает конфиг ---"
+$TSB --config=$CFG --mem=300M --name=c2 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "memory.max=300M (CLI win)" "314572800" "$(cat $CG/c2/memory.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 3. rw из конфига пишется, ro — нет ---"
+out=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c 'echo x > '"$W"'/rwd/ok && echo RW-OK' 2>&1)
+chk "rw запись прошла" "RW-OK" "$out"
+out=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c 'echo x > '"$W"'/rod/f 2>&1; cat '"$W"'/rod/f' 2>&1)
+chk "ro не пишется, читается" "data" "$out"
+grep -q x "$W/rod/f" && { echo "  FAIL ro перезаписан"; fail=1; }
+
+echo "--- 4. предупреждения: отсутствующий rw, unknown key ---"
+err=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c : 2>&1)
+chk "warn про nonexistent" "nonexistent-xyz" "$err"
+chk "warn про bogus" "unknown key" "$err"
+out=$($TSB --config=$CFG --cwd=$W -- /bin/sh -c "test -r \$HOME/.config/tool-sandbox/config && echo RO-EXPAND" 2>/dev/null)
+chk "ro=\$HOME/.config примонтирован" "RO-EXPAND" "$out"
+
+echo "--- 5. без конфига — поведение как раньше ---"
+$TSB --name=c3 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+m=$(cat $CG/c3/memory.max 2>&1)
+[[ "$m" != "209715200" ]] && echo "  OK   memory.max из pool ($m)" || { echo "  FAIL конфиг просочился"; fail=1; }
+wait $P 2>/dev/null
+
+echo "--- 6. TOOL_SANDBOX_CONFIG='' отключает; env указывает файл ---"
+out=$(TOOL_SANDBOX_CONFIG= $TSB --cwd=$W -- /bin/sh -c : 2>&1)
+[[ "$out" != *"unknown key"* ]] && echo "  OK   пустой env = конфиг выключен" || { echo "  FAIL"; fail=1; }
+out=$(TOOL_SANDBOX_CONFIG=$CFG $TSB --cwd=$W -- /bin/sh -c : 2>&1)
+chk "env-путь работает" "unknown key" "$out"
+
+echo "--- 7. шаблон в ~/.config не мешает ---"
+out=$($TSB --cwd=$W -- /bin/sh -c : 2>&1)
+[[ -z "$out" ]] && echo "  OK   шаблон (все закомментировано) молчит" || { echo "  FAIL [$out]"; fail=1; }
+
+rm -rf $W
+[[ $fail == 0 ]] && echo "CONF PASS" || echo "CONF FAIL"
