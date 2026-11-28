@@ -221,6 +221,8 @@ not the sandbox: check the leaf (`cat pool/<leaf>/cgroup.procs`, then
 | `start-opencode-web.sh` | Launch opencode with sandbox (sets `SHELL=sandbox-shell`, 2G scope) |
 | `start-qwen.sh` | Launch qwen with sandbox |
 | `start-dsh-web.sh` | Launch dsh with sandbox |
+| `patches/qwen-code/` | Reference copies of downstream qwen-code patches (live versions in `~/nix/common_overlays`; see *Downstream patches*) |
+| `patches/dsh/` | Reference copies of downstream deepseek-harness patches (same) |
 | `README.md` | This file |
 
 ## Deployment on a new system
@@ -424,6 +426,39 @@ Rust, next to `tool-sandbox`) owns the namespace:
   `~/nix/desktop1/ext/flake.nix`, `nix profile upgrade ext`). The wrapper
   finds the binary via `$TS_EXEC` → next to the script → `$PATH` → the
   `/tmp/opencode/tsb/ts-exec` dev mirror.
+
+## Downstream patches (qwen-code, dsh)
+
+The whole `SHELL=sandbox-shell` chain is pointless unless the agent actually
+*runs its tool calls through `$SHELL`* — and both qwen-code and dsh hardcode
+`bash`/`/bin/bash` in their shell executors.  These small downstream patches
+make them honour `$SHELL`, so the wrapper (cgroup leaf + bwrap, and `ts-exec`
+sessions) is picked up with no config change on the agent side.
+
+The copies in `patches/` are **reference snapshots**; the ones actually
+applied by the builds live in `~/nix/common_overlays` (`patches/qwen-code-*.patch`
+and `patches/dsh-*.patch`, wired from `qwen-code.nix` / `deepseek-harness.nix`).
+Edit there first, then sync the result back here so this repo keeps a
+documented, versioned record of what the sandbox integration depends on.
+Keep the file **names** identical on both sides: Nix adds a single-file path
+literal to the store as `hash(content)-basename`, so a rename alone churns
+the derivation hash (and the whole pnpm build) for nothing.
+
+| Patch | Touches | Purpose |
+|---|---|---|
+| `qwen-code/qwen-code-shell-utils.patch` | `core/src/utils/shell-utils.ts` | `getShellConfiguration()` returns `$SHELL` → Shell tool runs under `sandbox-shell` |
+| `qwen-code/qwen-code-runtime-shell.patch` | `core/src/sandbox/runtime-shell.ts` | Same for the internal sandbox path (bwrap/Landlock), which hardcoded `/bin/bash` |
+| `qwen-code/qwen-code-web-shell-autorecap.patch` | `web-shell/client/App.tsx` | Unrelated to sandboxing: gates Web Shell auto-recap on `general.showSessionRecap` instead of the always-announced `session_recap` capability |
+| `qwen-code/retry-forever.patch` | (api client) | **Not wired** anywhere — orphan from an older rev (rpm-limit retries), kept for reference |
+| `dsh/dsh-bash-local.patch` | `shell/bash-local/src/index.ts` | `LocalBashExecutor` uses `$SHELL` instead of hardcoded `bash` |
+| `dsh/dsh-bash-sandbox.patch` | `shell/bash-sandbox/src/index.ts` | `SandboxBashExecutor.confine()` passes `$SHELL` through the sandbox argv |
+
+Regenerating after a version bump: unpack the new `src` (e.g. `nix-build -E
+'...fetchFromGitHub...'`), try `patch -p1 --dry-run < <patch>`; on a rejected
+hunk, redo the edit against the new source and regenerate with
+`git diff -- <file> > <patch>` (paths must keep the `a/packages/...`
+prefixes), update the copy under `~/nix/common_overlays/patches` in place,
+then bump `version`/`hash`/`rev` in the overlay as usual.
 
 ## Troubleshooting
 
