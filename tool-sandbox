@@ -565,8 +565,11 @@ _ts_sweep_stale_tmp() {
     # A session that came up moments ago may not have written its pidfile yet.
     _mtime=$(stat -c %Y "$_d" 2>/dev/null || echo 0)
     (( _now - _mtime < 120 )) && continue
-    # ts-exec keeps the master's pid in "<socket>.pid".
-    _pid=$(tr -dc '0-9' < "${_d%.tmp}.sock.pid" 2>/dev/null || true)
+    # ts-exec keeps the master's pid in "<socket>.pid".  The read is grouped
+    # and the group's stderr redirected: `cmd < missing 2>/dev/null` would put
+    # the diagnostic on the *original* stderr, because the failing input
+    # redirection happens before `2>/dev/null` takes effect.
+    _pid=$( { tr -dc '0-9' < "${_d%.tmp}.sock.pid"; } 2>/dev/null || true)
     if [[ -z "$_pid" ]] || ! kill -0 "$_pid" 2>/dev/null; then
       rm -rf -- "$_d"
     fi
