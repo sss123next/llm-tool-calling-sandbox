@@ -170,9 +170,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# ts-exec binary: next to this script by default. If that copy cannot be
-# exec'd (noexec mount, e.g. /mnt/data — exit 126) fall back to the build
-# mirror. Override with TS_EXEC=...
+# ts-exec binary lookup: TS_EXEC env override > next to this script >
+# $PATH (nix profile installs it into llm-tools) > build mirror for the
+# noexec case (/mnt/data copies cannot exec — exit 126/127).
 _tsx_usable() {
   [[ -x "$1" ]] || return 1
   "$1" >/dev/null 2>&1
@@ -181,7 +181,12 @@ _tsx_usable() {
 }
 _TS_EXEC_DEFAULT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/ts-exec"
 if ! _tsx_usable "$_TS_EXEC_DEFAULT"; then
-  _TS_EXEC_DEFAULT="/tmp/opencode/tsb/ts-exec"
+  _tsx_from_path="$(command -v ts-exec 2>/dev/null)"
+  if [[ -n "$_tsx_from_path" ]] && _tsx_usable "$_tsx_from_path"; then
+    _TS_EXEC_DEFAULT="$_tsx_from_path"
+  else
+    _TS_EXEC_DEFAULT="/tmp/opencode/tsb/ts-exec"
+  fi
 fi
 TS_EXEC="${TS_EXEC:-$_TS_EXEC_DEFAULT}"
 
