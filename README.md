@@ -407,9 +407,69 @@ tool-sandbox --session=dev --cwd=$PWD -- ps -ef          # ...and is visible her
 tool-sandbox --kill-session=dev                          # nuke the whole session
 ```
 
-Usually you never pass the flag by hand: `start-*.sh` export
-`TOOL_SANDBOX_SESSION` into the server scope and `tool-sandbox` picks it up
-from the environment.
+**Making the name static.**  The session *name* is the only switch: calls that
+share it share the PID namespace, and — as soon as there is a session — they
+share `/tmp` and `/var/tmp` as well.  There is no second knob to turn, only
+three ways to pin the name:
+
+Per call, the flag:
+
+```bash
+tool-sandbox --session=dev --cwd=$PWD -- make -j
+```
+
+For a whole agent instance, the environment — this is the static way, and what
+`start-*.sh` do.  Once it is set, every tool call of that instance lands in the
+same PID namespace and the same `/tmp`, with no flags anywhere:
+
+```bash
+export TOOL_SANDBOX_SESSION=dev                              # launcher / profile
+systemd-run --scope --user -E TOOL_SANDBOX_SESSION=dev …     # one instance = one world
+```
+
+`--session=NAME` wins over `TOOL_SANDBOX_SESSION`; the environment only fills
+in when the flag is absent.  The config file deliberately has **no `session`
+key** (writing one earns you `config: unknown key 'session'`): a session
+belongs to a process tree, not to a machine.  Its `shared_tmp` key only says
+*how* a session's `/tmp` is mounted, and without a session there is nobody to
+share with — the wrapper says so on stderr and falls back to a private tmpfs.
+
+Both halves checked at once — a `setsid` daemon and a scratch file, each written
+by one call and found by the next:
+
+```bash
+tool-sandbox --session=dev -- bash -c 'setsid sleep 300 </dev/null >/dev/null 2>&1 & echo started'
+tool-sandbox --session=dev -- bash -c 'echo shared > /tmp/x'
+tool-sandbox --session=dev -- bash -c 'pgrep -a sleep; cat /tmp/x'    # 11 sleep 300 / shared
+tool-sandbox --session=dev --private-tmp -- bash -c 'cat /tmp/x'      # no such file
+```
+
+(`pgrep -a sleep`, not `pgrep -f`: the wrapper's own command line contains the
+pattern — see *Common problems*.)
+
+What a session leaves on disk is a few files under
+`$XDG_RUNTIME_DIR/tool-sandbox/sessions/`: `<name>.sock`, `<name>.sock.pid`,
+`<name>.tmp`, `<name>.log`.  `--kill-session` removes the first three; the log
+outlives the session, being the post-mortem of something you can no longer talk
+to, so delete it yourself if that bothers you.
+
+**Three limits to keep in mind.**
+
+- Shared state lasts exactly as long as the master.  After `--kill-session`, a
+  logout or a reboot — all of it is tmpfs under `/run/user` — the next call
+  under the same name starts empty, PID namespace and `/tmp` both.  A name buys
+  continuity, not persistence.
+- One name is one world for everybody who uses it.  Give two agents the same
+  `TOOL_SANDBOX_SESSION` and they really do see, and can kill, each other's
+  processes and scratch files: right for one agent's own calls, rarely wanted
+  between two of them, which is why `start-*.sh` generate a unique name per
+  instance instead of a constant one.
+- The sandbox's `/tmp` is not the *host's* `/tmp`, and no session name changes
+  that: the agent's own file tools (read/write/edit) run outside the sandbox and
+  write to the host `/tmp`, a different filesystem.  Crossing that boundary is
+  a bind, not a name: use the working directory (always bound rw) or an explicit
+  `rw = $HOME/.cache/sandbox-scratch` in the config, and have the agent put
+  scratch there instead of `/tmp`.
 
 **Architecture.** A per-session `ts-exec master` (static, zero-dependency
 Rust, next to `tool-sandbox`) owns the namespace:
@@ -492,6 +552,7 @@ mitigated by design:
 | `pgrep -f` finds "processes" that don't exist | It matches the wrapper shell whose cmdline contains the pattern; inside bwrap `/proc/PID/cgroup` reads `/` | Read the leaf's `cgroup.procs` from the host side instead |
 | `cannot create cgroup …/tool-sandbox/pool`, or the pool exists but nothing is limited | The delegated subtree is per-**uid** (`user-<uid>.slice/user@<uid>.service`); assuming a fixed one put one user's pool where another user's never is — and a wrong path is not an error, just a missing pool | Resolved from the running uid (`tool-sandbox --cgroup-base` shows it; inside a user namespace the outer uid comes from `uid_map`, since `id -u` reads 0 there). Set `CGROUP_BASE` or config `cgroup_base` for a non-standard slice |
 | `/run/user/$UID` filling up, or a session's `/tmp` full of someone else's scratch | A session's shared `/tmp` lives there and outlives calls by design; `mem`/`memory.max` do not bound tmpfs. | Look with `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp`, tear dead sessions down with `--kill-session` (a session that starts sweeps the directories whose master is gone) |
+| The agent's own write/edit tool left a file in `/tmp` and the tool call cannot see it (or the reverse) | The agent's file tools run **outside** the sandbox and touch the host `/tmp`; the call runs inside bwrap with a `/tmp` of its own (a session's shared tmpfs, or a private one). No session name crosses a mount namespace | Keep scratch where both sides reach it: the working directory (always bound rw) or config `rw = /abs/dir`. To share `/tmp` *between calls*, use `--session=NAME` / `TOOL_SANDBOX_SESSION=NAME` (see *Shared PID-ns sessions*) |
 | In a `--session` wrapper **every** tool call dies with `bwrap: --setenv takes two arguments`, while read/write tools keep working | bwrap never got its whole argv: the pre-v2 `RUN` payload delimited argv with `\0\0`, so it was **silently truncated at the first empty element** — and a bare `--env=K=` is exactly `--setenv K ""`. `sandbox-shell` sent `--env=OPENCODE_TERMINAL=` whenever that variable was unset, so any launcher other than opencode (which exports it) killed its own session at the first call | `RUN` payload v2 carries element counts (see `ts-exec.rs`); the client probes the master with `PING` and either uses the legacy encoding or refuses loudly, and `sandbox-shell` no longer forwards empty values. Sessions started by an old binary must be recreated: `tool-sandbox --kill-session=NAME` |
 
 Diagnosing throttling — walk the ancestor chain and read the counters:

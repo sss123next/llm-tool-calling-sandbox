@@ -375,8 +375,63 @@ tool-sandbox --session=dev --cwd=$PWD -- ps -ef          # ……并且在这里
 tool-sandbox --kill-session=dev                          # 端掉整个会话
 ```
 
-通常你不需要手工传这个参数：`start-*.sh` 会把 `TOOL_SANDBOX_SESSION` 导出进服务器的
-scope，`tool-sandbox` 自行从环境中取得。
+**如何固定名字。** 会话*名字*就是唯一的开关：同名调用共享 PID 命名空间，而一旦
+有了会话，`/tmp` 与 `/var/tmp` 也随之共享。没有第二个需要打开的旋钮；固定名字
+只有三种方式。
+
+逐次调用——用参数：
+
+```bash
+tool-sandbox --session=dev --cwd=$PWD -- make -j
+```
+
+整个智能体实例——用环境变量：这才是“静态”的做法，`start-*.sh` 就是这么干的。
+一旦设好，该实例的每次工具调用都会落进同一个 PID 命名空间和同一个 `/tmp`，
+不必带任何参数：
+
+```bash
+export TOOL_SANDBOX_SESSION=dev                              # 启动器 / profile
+systemd-run --scope --user -E TOOL_SANDBOX_SESSION=dev …     # 一个实例 = 一个世界
+```
+
+`--session=NAME` 优先于 `TOOL_SANDBOX_SESSION`：只有参数缺席时环境才补位。配置
+文件里*故意***没有** `session` 这个键（写了会得到
+`config: unknown key 'session'`）：会话属于某棵进程树，而不是属于这台机器。那里
+的 `shared_tmp` 只说明会话的 `/tmp` *怎样*挂载；没有会话就无从共享——wrapper 会
+在 stderr 上说明，并退回每次调用一个私有 tmpfs。
+
+一次验证两半——一个 `setsid` 守护进程加一个临时文件，各由一次调用写下、被下一次
+找到：
+
+```bash
+tool-sandbox --session=dev -- bash -c 'setsid sleep 300 </dev/null >/dev/null 2>&1 & echo started'
+tool-sandbox --session=dev -- bash -c 'echo shared > /tmp/x'
+tool-sandbox --session=dev -- bash -c 'pgrep -a sleep; cat /tmp/x'    # 11 sleep 300 / shared
+tool-sandbox --session=dev --private-tmp -- bash -c 'cat /tmp/x'      # 没有这个文件
+```
+
+（用 `pgrep -a sleep` 而不是 `pgrep -f`：wrapper 自己的命令行里就含有该模式——
+见*常见问题*。）
+
+会话在磁盘上留下的不过是
+`$XDG_RUNTIME_DIR/tool-sandbox/sessions/` 下的几个文件：`<name>.sock`、
+`<name>.sock.pid`、`<name>.tmp`、`<name>.log`。`--kill-session` 清掉前三个；
+日志比会话活得久——它是对一个再也无法对话的对象的验尸记录——介意就自己删。
+
+**三个需要记住的边界。**
+
+- 共享状态只与 master 同寿。`--kill-session`、登出或重启之后（这些全在
+  `/run/user` 下的 tmpfs 里），同名的一次新调用会从零开始，PID 命名空间和
+  `/tmp` 都是空的。名字买来的是连续性，不是持久化。
+- 一个名字对所有使用它的人就是同一个世界。给两个智能体同一个
+  `TOOL_SANDBOX_SESSION`，它们真的能看见、也能杀掉彼此的进程和临时文件：对同一个
+  智能体的调用正合需要，在两个智能体之间则几乎总是错的，所以 `start-*.sh` 为每个
+  实例生成唯一名字，而不是写死一个。
+- 沙箱的 `/tmp` 不是*宿主*的 `/tmp`，任何会话名都改变不了这一点：智能体自己的
+  文件工具（read/write/edit）运行在沙箱之外，写的是宿主 `/tmp`，那是另一个文件
+  系统。跨过这条边界靠的是 bind，不是名字：用工作目录（总是以 rw 挂载），或在配置里
+  显式写 `rw = $HOME/.cache/sandbox-scratch`，并让智能体把临时内容放到那里而不是
+  `/tmp`。
 
 **架构。** 每个会话有一个 `ts-exec master`（静态、零依赖的 Rust 程序，与
 `tool-sandbox` 放在一起），由它持有该命名空间：
@@ -454,6 +509,7 @@ cgroup + bwrap，以及 `ts-exec` 会话）无需在代理侧改任何配置即�
 | `pgrep -f` 找到并不存在的“进程” | 它匹配到了包装 shell（其 cmdline 含有该模式）；在 bwrap 内 `/proc/PID/cgroup` 读出来是 `/` | 改为主机侧读取叶子的 `cgroup.procs` |
 | `cannot create cgroup …/tool-sandbox/pool`，或者池存在但什么都没被限制 | 被委派的子树是按 **uid** 划分的（`user-<uid>.slice/user@<uid>.service`）；以为是固定路径，结果把某个用户的池建在另一个用户永远不会出现的地方——而且路径写错不算错误，只是“池不见了” | 由运行时的 uid 解析（`tool-sandbox --cgroup-base` 会显示；在 user namespace 内，外部 uid 取自 `uid_map`，因为那里 `id -u` 读到 0）。非标准 slice 请设置 `CGROUP_BASE` 或配置项 `cgroup_base` |
 | `/run/user/$UID` 被写满，或某会话的 `/tmp` 塞满了别人的临时文件 | 会话的共享 `/tmp` 就住在那里，并且按设计比单次调用更长寿；`mem`/`memory.max` 并不约束 tmpfs。 | 用 `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp` 查看，用 `--kill-session` 拆除已死的会话（新启动的会话会清扫那些 master 已消失的目录） |
+| 智能体自己的 write/edit 工具把文件放进 `/tmp`，工具调用却看不见它（反之亦然） | 智能体的文件工具运行在沙箱**之外**，动的是宿主的 `/tmp`；调用则在 bwrap 内运行，带着自己的 `/tmp`（会话的共享 tmpfs，或私有的）。任何会话名都穿不过 mount namespace 边界 | 把临时内容放在两侧都够得着的地方：工作目录（总是以 rw 挂载）或配置里的 `rw = /abs/dir`。要在**调用之间**共享 `/tmp`，请用 `--session=NAME` / `TOOL_SANDBOX_SESSION=NAME`（见*共享 PID 命名空间的会话*） |
 | 在带 **`--session`** 的 wrapper 里**每一次**工具调用都以 `bwrap: --setenv takes two arguments` 失败，而 read/write 工具照常工作 | bwrap 从未拿到完整的 argv：v2 之前的 `RUN` 载荷用 `\0\0` 分隔 argv，于是它在**第一个空元素处被静默截断**——而光秃秃的 `--env=K=` 恰好就是 `--setenv K ""`。每当 `OPENCODE_TERMINAL` 未设置时，`sandbox-shell` 都会发出 `--env=OPENCODE_TERMINAL=`，因此除 opencode（它会导出该变量）之外的任何启动器，都会在第一次调用就杀掉自己的会话 | `RUN` 载荷 v2 携带元素个数（见 `ts-exec.rs`）；客户端先用 `PING` 探测 master，然后要么使用旧编码，要么明确拒绝，且 `sandbox-shell` 不再转发空值。由旧二进制建立的会话必须重建：`tool-sandbox --kill-session=NAME` |
 
 诊断限流——沿祖先链走一遍并读出计数器：
