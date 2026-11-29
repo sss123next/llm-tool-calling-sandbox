@@ -20,7 +20,7 @@ Built-in sandboxes (qwen-code's bwrap/Landlock path, dsh's
 `SandboxBashExecutor`) isolate *the command* within whatever bounds their
 authors thought of. They do not solve the resource layer or the blast radius:
 neither bwrap nor Landlock caps resources at all, and a process running inside
-them lives in *your* user session exactly as it would unsandboxed. Four things
+them lives in *your* user session exactly as it would unsandboxed. Five things
 this adds on top:
 
 **1. Protect the user from the LLM.** A tool call runs under your uid; outside
@@ -54,6 +54,21 @@ handler (kills leftovers in the leaf and removes its cgroup), `--kill-session`
 for sessions. Without this, `nohup npm run dev &` becomes an immortal orphan
 under your uid that you then hunt across the whole system.
 
+**5. Configure one thing instead of one thing per agent.** Each built-in
+sandbox speaks its own dialect: qwen-code reads `tools.sandbox` out of
+`settings.json`, dsh configures its `SandboxBashExecutor` on the Java side, an
+agent that ships no sandbox at all has nothing to configure — so N agents means
+N schemas to learn, keep in sync by hand and re-learn after every upstream
+rewrite. The hook used here is the one every program already honours: `SHELL`.
+Export `SHELL=sandbox-shell` and the agent — any of them, sandboxed or not —
+sends every tool call through one wrapper, reading one config file, into one
+pool; that file is re-read on every call, so an edit applies to the next call
+with no restart. Differences between agents become per-agent config *files*
+(`TOOL_SANDBOX_CONFIG=…`), not per-agent patches, and the same shell outside an
+agent (`make` in a script, a terminal you opened yourself) is covered by the
+same setup. The agent's own confinement is switched off rather than stacked: two
+bwrap layers do not compose without privileges.
+
 Plus a small but sore point: built-in sandboxes usually do not work on NixOS
 due to a hardcoded `/bin/bash` (see *Downstream patches*), and `nproc` lies
 inside them — hence `make -j64` against a 6-core quota (fixed by exporting
@@ -67,6 +82,7 @@ inside them — hence `make -j64` against a 6-core quota (fixed by exporting
 | the agent daemon | OOM from a tool call | two tiers: an OOM dies inside its own leaf |
 | the desktop/system | all of the above, summed | one pool budget (RAM/CPU/PIDs) |
 | hygiene | orphans: dev servers, watchers | `--die-with-parent`, cleanup, `--kill-session` |
+| your config | a sandbox dialect per agent, each drifting | one hook (`SHELL=sandbox-shell`), one config file, per-agent variants via `TOOL_SANDBOX_CONFIG` |
 
 ## Architecture: Two-tier resource model
 
