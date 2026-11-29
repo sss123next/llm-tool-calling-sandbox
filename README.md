@@ -14,6 +14,60 @@ with explicit resource limits, and cleaned up automatically on exit.  An
 optional **shared PID namespace per session** (`ts-exec`) lets dev servers and
 watchers survive across tool calls while keeping per-call isolation.
 
+## Why this, when the agent already ships a sandbox?
+
+Built-in sandboxes (qwen-code's bwrap/Landlock path, dsh's
+`SandboxBashExecutor`) isolate *the command* within whatever bounds their
+authors thought of. They do not solve the resource layer or the blast radius:
+neither bwrap nor Landlock caps resources at all, and a process running inside
+them lives in *your* user session exactly as it would unsandboxed. Four things
+this adds on top:
+
+**1. Protect the user from the LLM.** A tool call runs under your uid; outside
+a namespace, a prompted `pkill -f node`, `kill -9 -1` or fork bomb reaches your
+entire session — browser, ssh, desktop. Every call gets a private PID namespace
+(`--unshare-pid` + a fresh `/proc`), so there is nothing to kill beyond it.
+Filesystem-wise, only the cwd and explicitly passed rw binds are writable,
+system paths are ro-bind, and anything not mounted simply does not exist
+inside. `pids.max` cuts off fork bombs. A built-in sandbox covers exactly the
+cases its author thought of — and only inside the call.
+
+**2. Protect the agent (daemon) from its own tool call.** A runaway
+`cargo build` eats all the RAM, and the kernel OOM-killer picks its victim by
+global oom_score — very often the fattest process around, i.e. the agent's own
+daemon, mid-session. Limiting the daemon by hand (`MemoryMax=2G` on its systemd
+scope) makes it worse: cgroup v2 inheritance pushes that limit onto every tool
+call (see *The cgroup v2 constraint*). The two-tier model fixes exactly this:
+the daemon sits in its scope, calls live in leaves under `pool/` (a sibling of
+`app.slice/`), and an OOM inside a leaf kills only that leaf's processes — the
+daemon and neighbouring calls are untouched.
+
+**3. Protect the system from everyone at once.** `pool/` is a single
+cross-agent budget: however many wrappers you start, all tool calls together
+stay under 16 GB / 6 cores / 4096 PIDs — the desktop, login and the rest keep
+their headroom. Built-in sandboxes do not cap resources in principle, and each
+agent lives on its own ledger: start three agents and nobody counts the "×3
+budget".
+
+**4. Leave nothing behind after a call.** `--die-with-parent`, the cleanup
+handler (kills leftovers in the leaf and removes its cgroup), `--kill-session`
+for sessions. Without this, `nohup npm run dev &` becomes an immortal orphan
+under your uid that you then hunt across the whole system.
+
+Plus a small but sore point: built-in sandboxes usually do not work on NixOS
+due to a hardcoded `/bin/bash` (see *Downstream patches*), and `nproc` lies
+inside them — hence `make -j64` against a 6-core quota (fixed by exporting
+`OMP_NUM_THREADS`).
+
+| Whose hide we save | Threat | Mechanism |
+|---|---|---|
+| your session | `pkill -f`, `kill -9 -1`, ptrace | private PID namespace, fresh `/proc` |
+| your files | `rm -rf ~`, writes outside the repo | only cwd + rw binds writable, system ro |
+| your login | fork bomb | `pids.max` on leaf and pool |
+| the agent daemon | OOM from a tool call | two tiers: an OOM dies inside its own leaf |
+| the desktop/system | all of the above, summed | one pool budget (RAM/CPU/PIDs) |
+| hygiene | orphans: dev servers, watchers | `--die-with-parent`, cleanup, `--kill-session` |
+
 ## Architecture: Two-tier resource model
 
 ```
