@@ -66,12 +66,30 @@ if [[ ! -d "$CGROUP_BASE" ]]; then
   echo "Created $CGROUP_BASE"
 fi
 
-# Enable all controllers for sub-cgroups
-for ctrl in cpuset cpu io memory pids; do
-  if ! grep -q "$ctrl" "$CGROUP_BASE/cgroup.subtree_control" 2>/dev/null; then
-    echo "+$ctrl" > "$CGROUP_BASE/cgroup.subtree_control" 2>/dev/null && echo "  Enabled $ctrl in base" || echo "  FAIL: $ctrl"
-  fi
-done
+# Enable all controllers for sub-cgroups.
+# NOTE: the check MUST be a whole-word match.  A plain `grep -q cpu` also
+# matches "cpuset", so enabling cpuset first made the script believe cpu was
+# already on: the cpu controller was never enabled, cpu.max never appeared in
+# the pool, and every later sandbox hit EACCES on the missing file.
+_ctrl_enabled() { # $1 = cgroup dir, $2 = controller name
+  local list
+  list=" $(cat "$1/cgroup.subtree_control" 2>/dev/null) "
+  [[ "$list" == *" $2 "* ]]
+}
+_enable_ctrls() { # $1 = cgroup dir, $2 = label for messages
+  local dir="$1" tag="$2" ctrl
+  for ctrl in cpuset cpu io memory pids; do
+    _ctrl_enabled "$dir" "$ctrl" && continue
+    # Only ask for controllers the parent actually offers.
+    [[ " $(< "$dir/cgroup.controllers") " == *" $ctrl "* ]] || continue
+    if { echo "+$ctrl" > "$dir/cgroup.subtree_control"; } 2>/dev/null; then
+      echo "  Enabled $ctrl in $tag"
+    else
+      echo "  FAIL: $ctrl in $tag"
+    fi
+  done
+}
+_enable_ctrls "$CGROUP_BASE" base
 
 # The base node must NEVER carry resource limits: the effective limit of any
 # cgroup is min() over its ancestor chain, so a stray value here silently
@@ -109,11 +127,7 @@ echo "$POOL_PIDS" > "$CGROUP_POOL/pids.max" 2>/dev/null \
   && echo "  pids.max=$POOL_PIDS" || echo "  FAIL pids.max"
 
 # Enable controllers in pool for per-call sub-cgroups
-for ctrl in cpuset cpu io memory pids; do
-  if ! grep -q "$ctrl" "$CGROUP_POOL/cgroup.subtree_control" 2>/dev/null; then
-    echo "+$ctrl" > "$CGROUP_POOL/cgroup.subtree_control" 2>/dev/null && echo "  Enabled $ctrl in pool" || echo "  FAIL $ctrl in pool"
-  fi
-done
+_enable_ctrls "$CGROUP_POOL" pool
 
 echo ""
 echo "=== tool-sandbox cgroup hierarchy ==="

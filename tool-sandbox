@@ -387,6 +387,37 @@ fi
 
 # --- Setup cgroup ---
 _resolve_cgroup_base
+# cgroupfs cannot create files: writing to a control file the kernel did not
+# expose (its controller is missing from the parent's cgroup.subtree_control)
+# fails with EACCES, not ENOENT -- and bash prints that error BEFORE the
+# trailing `2>/dev/null` of the same simple command takes effect (redirections
+# are applied left to right), so `|| true` does not hide it either.
+# Hence: enable missing controllers here, and only ever write to files that
+# exist, with the shell's own message silenced by a group redirection.
+_cg_ctrl_on() { # dir, controller
+  local list
+  # NOTE: `$(< file 2>/dev/null)` silently yields nothing (the redirection
+  # defeats the fast path), so read with cat here.
+  list=" $(cat "$1/cgroup.subtree_control" 2>/dev/null) "
+  [[ "$list" == *" $2 "* ]]
+}
+_ensure_controllers() { # dir
+  local dir="$1" ctrl
+  [[ -d "$dir" ]] || return 0
+  for ctrl in cpuset cpu io memory pids; do
+    _cg_ctrl_on "$dir" "$ctrl" && continue
+    [[ " $(cat "$dir/cgroup.controllers" 2>/dev/null) " == *" $ctrl "* ]] || continue
+    { echo "+$ctrl" > "$dir/cgroup.subtree_control"; } 2>/dev/null || true
+  done
+}
+_cg_set() { # file, value
+  local f="$1" v="$2"
+  if [[ -e "$f" ]]; then
+    { echo "$v" > "$f"; } 2>/dev/null || true
+  else
+    echo "tool-sandbox: WARN $f missing (controller not enabled?) — limit '$v' not applied" >&2
+  fi
+}
 _ensure_cgroup() { # $1 = dir; a readable failure beats a silent wrong-uid path
   [[ -d "$1" ]] && return 0
   mkdir -p "$1" 2>/dev/null && return 0
@@ -457,6 +488,8 @@ fi
 
 NAME="${NAME:-ts-$$-$RANDOM}"
 CGROUP_INVOCATION="${PARENT_CG}/${NAME}"
+_ensure_controllers "$CGROUP_BASE"
+_ensure_controllers "$PARENT_CG"
 mkdir -p "$CGROUP_INVOCATION"
 
 # Per-call limits
@@ -470,11 +503,11 @@ if [[ -n "$MEM" ]]; then
     *[gG]) MEM_BYTES=$(( ${MEM%[gG]} * 1024 * 1024 * 1024 )) ;;
     *)     MEM_BYTES="$MEM" ;;
   esac
-  echo "$MEM_BYTES" > "$CGROUP_INVOCATION/memory.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/memory.max" "$MEM_BYTES"
 else
   # Inherit pool value explicitly — protects against changes in ancestors
   POOL_MEM="$(cat "$PARENT_CG/memory.max" 2>/dev/null || echo max)"
-  echo "$POOL_MEM" > "$CGROUP_INVOCATION/memory.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/memory.max" "$POOL_MEM"
 fi
 
 if [[ -n "$MEM_HIGH" ]]; then
@@ -484,21 +517,21 @@ if [[ -n "$MEM_HIGH" ]]; then
     *[gG]) MH_BYTES=$(( ${MEM_HIGH%[gG]} * 1024 * 1024 * 1024 )) ;;
     *)     MH_BYTES="$MEM_HIGH" ;;
   esac
-  echo "$MH_BYTES" > "$CGROUP_INVOCATION/memory.high" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/memory.high" "$MH_BYTES"
 fi
 
 if [[ -n "$PIDS" ]]; then
-  echo "$PIDS" > "$CGROUP_INVOCATION/pids.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/pids.max" "$PIDS"
 else
   POOL_PIDS="$(cat "$PARENT_CG/pids.max" 2>/dev/null || echo max)"
-  echo "$POOL_PIDS" > "$CGROUP_INVOCATION/pids.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/pids.max" "$POOL_PIDS"
 fi
 
 if [[ -n "$CPU" ]]; then
-  echo "$CPU" > "$CGROUP_INVOCATION/cpu.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/cpu.max" "$CPU"
 else
   POOL_CPU="$(cat "$PARENT_CG/cpu.max" 2>/dev/null || echo max)"
-  echo "$POOL_CPU" > "$CGROUP_INVOCATION/cpu.max" 2>/dev/null || true
+  _cg_set "$CGROUP_INVOCATION/cpu.max" "$POOL_CPU"
 fi
 
 # Run the sandboxed command in a SUBSHELL that moves itself to the
