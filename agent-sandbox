@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 the tool-sandbox authors
+#
+# agent-sandbox — run an LLM agent DAEMON inside a filesystem whitelist
+#
+# tool-sandbox confines a *tool call*: `SHELL=sandbox-shell` routes every
+# shell command into a bwrap + cgroup leaf.  The agent process itself — and
+# with it the built-in read/write/edit/glob/grep tools, LSP servers it spawns,
+# and every path those resolve — still runs with the full $HOME.  This script
+# puts the daemon in the same kind of sandbox:
+#
+#   - a mount namespace whose writable surface is explicit: the project
+#     directory (cwd) always, plus whatever the profile lists under `rw`;
+#   - the real $HOME is replaced by a tmpfs, so `rm -rf ~` from a tool or a
+#     stray script hits an empty scratch directory, not your dotfiles;
+#   - system paths (/nix, /etc, ...) are read-only, and anything not bound
+#     simply does not exist inside;
+#   - the delegated cgroup subtree is bound read-write, so tool calls made
+#     INSIDE this sandbox can still get their leaf under the shared pool.
+#
+# Calls are expected to run in --inherit mode (TOOL_SANDBOX_INHERIT=1 is
+# exported below): the daemon's mount namespace is then the one and only
+# filesystem boundary, and a call adds only its private pid namespace and
+# cgroup leaf.  That is what makes the agent's own write tool and its shell
+# tool see byte-for-byte the same files — including /tmp, which two separate
+# mount namespaces could never share.
+#
+# NOT isolated on purpose:
+#   - network (the agent must reach its LLM API; --no-net would break it),
+#   - PID namespace (no pid-ns means no pid-1 reaper to leak zombies into a
+#     long-lived daemon; `kill -9 -1` protection belongs to the call layer,
+#     which still has its own pid ns),
+#   - cgroup namespace (tool-sandbox inside must address the real delegated
+#     subtree; a cgroup ns would reduce it to "/").
+#
+# Usage:
+#   agent-sandbox [options] -- command [args...]
+#
+# Options:
+#   --config=PATH       Profile file (default: $TOOL_SANDBOX_AGENT_CONFIG,
+#                       else agent.conf under
+#                       ${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox)
+#   --rw=PATH           Extra read-write bind (repeatable)
+#   --ro=PATH           Extra read-only bind (repeatable)
+#   --cwd=DIR           Working directory / project root (default: current)
+#   --calls=inherit     Tool calls inherit this filesystem (default)
+#   --calls=remount     Tool calls re-mount their own whitelist (tool-sandbox
+#                       default; /tmp then diverges between agent and calls)
+#   --no-calls-config   Do not import ro/rw paths from the tool-call config
+#   --home-tmpfs        Replace $HOME with a tmpfs (default)
+#   --no-home-tmpfs     Bind the real $HOME (no isolation of dotfiles)
+#   --dev=minimal|full  minimal (default): --dev + host /dev/pts + /dev/shm;
+#                       full: bind the whole host /dev
+#   --no-default-ro     Do not bind the system paths (/nix, /etc, ...)
+#   --cgroup-base[=P]   Print the cgroup subtree and exit, or set it explicitly
+#   -h, --help          This text
+#
+# Configuration file ("key = value", same syntax as tool-sandbox):
+#   ro = PATH           read-only bind (repeatable)
+#   rw = PATH           read-write bind (repeatable)
+#   calls = inherit|remount
+#   calls_config = 0|1  import the tool-call config's ro/rw paths (default 1)
+#   home_tmpfs = 0|1
+#   dev = minimal|full
+#   cgroup_base = PATH
+#   no_default_ro = 0|1
+#
+# Path values get `~` and $VAR expansion through the shell (trusted input:
+# keep the file owned by you).  Missing `ro` paths are skipped silently,
+# missing `rw` paths warn — same semantics as tool-sandbox.
+#
+# Env:
+#   TOOL_SANDBOX_AGENT_CONFIG  profile path (empty disables the file)
+#   CGROUP_BASE                delegated cgroup subtree (else auto-detected)
+#   TOOL_SANDBOX_TS            path to the tool-sandbox script (for the above)
+set -euo pipefail
+
+: "${HOME:=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)}"
+
+_self_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")"
+
+# --- Find bwrap (same order as tool-sandbox) ---
+BWRAP=""
+for try in "$(command -v bwrap 2>/dev/null || true)" \
+           "$HOME/.nix-profile/bin/bwrap" \
+           "/run/current-system/sw/bin/bwrap"; do
+  if [[ -n "$try" && -x "$try" ]]; then BWRAP="$try"; break; fi
+done
+if [[ -z "$BWRAP" ]]; then
+  echo "FATAL: bwrap not found. Install it: nix shell nixpkgs#bubblewrap" >&2
+  exit 1
+fi
+
+# --- Find tool-sandbox (only needed to auto-detect the cgroup subtree) ---
+TOOL_SANDBOX="${TOOL_SANDBOX_TS:-}"
+if [[ -z "$TOOL_SANDBOX" ]]; then
+  for try in "$HOME/bin/tool-sandbox" "$_self_dir/tool-sandbox" \
+             "$(command -v tool-sandbox 2>/dev/null || true)" \
+             /run/current-system/sw/bin/tool-sandbox; do
+    # -f, not -x: a git checkout may live on a noexec mount, and we invoke it
+    # as `bash "$TOOL_SANDBOX"` anyway.
+    if [[ -n "$try" && -f "$try" ]]; then TOOL_SANDBOX="$try"; break; fi
+  done
+fi
+
+# --- Defaults / option state ---
+declare -a RW_MOUNTS=()
+declare -a RO_MOUNTS=()
+CWD=""
+CALLS=""
+HOME_TMPFS=""
+DEV_MODE=""
+NO_DEFAULT_RO=""
+CGROUP_BASE="${CGROUP_BASE:-}"
+PRINT_CGROUP_BASE=""
+
+CONFIG_DEFAULT="${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/agent.conf"
+CONFIG_FILE=""
+CALLS_CONFIG=""
+
+# Normalise a config file into "key<TAB>value": comments (whole-line and
+# trailing), blank lines and key-less lines dropped, `~` and $VAR expanded.
+# The agent profile and the tool-call config share exactly this syntax.
+_conf_lines() { # file
+  local line key val
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ "$line" =~ ^[[:space:]]*[#\;] ]] && continue
+    line="${line%%[[:space:]][#\;]*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" != *=* ]] && continue
+    key="${line%%=*}"; val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val/#\~/$HOME}"
+    val="$(eval printf '%s' "\"$val\"" 2>/dev/null || printf '%s' "$val")"
+    printf '%s\t%s\n' "$key" "$val"
+  done < "$1"
+}
+
+# --- Config file ---
+# --config= wins over the env; an env value that points at a missing file
+# falls back to agent.conf instead of silently binding nothing (a wrong path
+# means "the daemon gets no state dir", which is worth the second chance).
+for _a in "$@"; do
+  case "$_a" in --config=*) CONFIG_FILE="${_a#*=}" ;; esac
+done
+if [[ -n "$CONFIG_FILE" ]]; then
+  :
+elif [[ -n "${TOOL_SANDBOX_AGENT_CONFIG+x}" ]]; then
+  CONFIG_FILE="$TOOL_SANDBOX_AGENT_CONFIG"
+elif [[ -f "$CONFIG_DEFAULT" ]]; then
+  CONFIG_FILE="$CONFIG_DEFAULT"
+fi
+if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
+  if [[ "$CONFIG_FILE" != "$CONFIG_DEFAULT" && -f "$CONFIG_DEFAULT" ]]; then
+    echo "agent-sandbox: profile $CONFIG_FILE not found, using $CONFIG_DEFAULT" >&2
+    CONFIG_FILE="$CONFIG_DEFAULT"
+  else
+    echo "agent-sandbox: profile not found: $CONFIG_FILE" >&2
+    echo "agent-sandbox:   the project (cwd) is still writable; copy a profile from" >&2
+    echo "agent-sandbox:   profiles/ in the tool-sandbox tree to ~/.config/tool-sandbox/" >&2
+    CONFIG_FILE=""
+  fi
+fi
+
+if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
+  while IFS=$'\t' read -r _key _val; do
+    [[ -n "$_key" ]] || continue
+    case "$_key" in
+      ro)  [[ -e "$_val" ]] && RO_MOUNTS+=("$_val") ;;
+      rw)  if [[ -d "$_val" ]]; then
+             RW_MOUNTS+=("$_val")
+           else
+             echo "agent-sandbox: config rw path missing, skipped: $_val" >&2
+           fi ;;
+      calls)       case "$_val" in
+                     inherit|remount) CALLS="$_val" ;;
+                     *) echo "agent-sandbox: config: calls wants inherit|remount, got '$_val'" >&2 ;;
+                   esac ;;
+      calls_config) case "$_val" in
+                     1|true|yes|on)  CALLS_CONFIG="1" ;;
+                     0|false|no|off) CALLS_CONFIG="0" ;;
+                     *) echo "agent-sandbox: config: calls_config wants 0/1, got '$_val'" >&2 ;;
+                   esac ;;
+      home_tmpfs)  case "$_val" in
+                     1|true|yes|on)  HOME_TMPFS="1" ;;
+                     0|false|no|off) HOME_TMPFS="0" ;;
+                     *) echo "agent-sandbox: config: home_tmpfs wants 0/1, got '$_val'" >&2 ;;
+                   esac ;;
+      dev)         case "$_val" in
+                     minimal|full) DEV_MODE="$_val" ;;
+                     *) echo "agent-sandbox: config: dev wants minimal|full, got '$_val'" >&2 ;;
+                   esac ;;
+      no_default_ro) case "$_val" in
+                     1|true|yes|on)  NO_DEFAULT_RO="1" ;;
+                     0|false|no|off) NO_DEFAULT_RO="" ;;
+                     *) echo "agent-sandbox: config: no_default_ro wants 0/1, got '$_val'" >&2 ;;
+                   esac ;;
+      cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
+      *)           echo "agent-sandbox: config: unknown key '$_key'" >&2 ;;
+    esac
+  done < <(_conf_lines "$CONFIG_FILE")
+fi
+
+# --- Command line ---
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config=*)      shift ;;
+    --rw=*)          RW_MOUNTS+=("${1#*=}"); shift ;;
+    --ro=*)          RO_MOUNTS+=("${1#*=}"); shift ;;
+    --cwd=*)         CWD="${1#*=}"; shift ;;
+    --calls=*)       CALLS="${1#*=}"; shift ;;
+    --calls-config)  CALLS_CONFIG="1"; shift ;;
+    --no-calls-config) CALLS_CONFIG="0"; shift ;;
+    --home-tmpfs)    HOME_TMPFS="1"; shift ;;
+    --no-home-tmpfs) HOME_TMPFS="0"; shift ;;
+    --dev=*)         DEV_MODE="${1#*=}"; shift ;;
+    --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
+    --cgroup-base=*) CGROUP_BASE="${1#*=}"; shift ;;
+    --cgroup-base)   PRINT_CGROUP_BASE="1"; shift ;;
+    --)              shift; break ;;
+    -h|--help)
+      sed -n '/^# Usage:/,/^set -euo pipefail/{/^set -euo pipefail/d; s/^# \{0,1\}//; p}' \
+        "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *) break ;;
+  esac
+done
+
+# The daemon's mount namespace is the outer bound for every tool call: calls
+# inherit it, and a nested tool-sandbox cannot bind a path this process does
+# not see.  So the ro/rw paths from the *tool-call* config are imported here
+# too — otherwise `rw = ~/.gnupg` or `ro = ~/Downloads` works in a plain shell
+# and silently disappears under agent-sandbox.  Limits and other keys stay
+# per-call.  `calls_config = 0` (or --no-calls-config) turns this off; this
+# runs after the CLI so the flag can win.
+if [[ "${CALLS_CONFIG:-1}" == "1" ]]; then
+  # Unset = the default config; explicitly empty = disabled (same convention
+  # as tool-sandbox's TOOL_SANDBOX_CONFIG).
+  if [[ -n "${TOOL_SANDBOX_CONFIG+x}" ]]; then
+    _ccfg="$TOOL_SANDBOX_CONFIG"
+  else
+    _ccfg="${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox/config"
+  fi
+  if [[ -n "$_ccfg" && -f "$_ccfg" ]]; then
+    while IFS=$'\t' read -r _key _val; do
+      [[ -n "$_key" ]] || continue
+      case "$_key" in
+        ro) [[ -e "$_val" ]] && RO_MOUNTS+=("$_val") ;;
+        rw) if [[ -d "$_val" ]]; then
+              RW_MOUNTS+=("$_val")
+            else
+              echo "agent-sandbox: call config rw path missing, skipped: $_val" >&2
+            fi ;;
+      esac
+    done < <(_conf_lines "$_ccfg")
+  fi
+fi
+
+: "${HOME_TMPFS:=1}"
+: "${DEV_MODE:=minimal}"
+: "${CALLS:=inherit}"
+CWD="${CWD:-$PWD}"
+
+if [[ "$CALLS" != "inherit" && "$CALLS" != "remount" ]]; then
+  echo "agent-sandbox: --calls wants inherit|remount, got '$CALLS'" >&2
+  exit 2
+fi
+if [[ "$DEV_MODE" != "minimal" && "$DEV_MODE" != "full" ]]; then
+  echo "agent-sandbox: --dev wants minimal|full, got '$DEV_MODE'" >&2
+  exit 2
+fi
+
+# --- cgroup subtree: needed read-write so tool calls can create leaves ---
+_resolve_cgroup_base() {
+  if [[ -z "$CGROUP_BASE" && -n "$TOOL_SANDBOX" ]]; then
+    CGROUP_BASE="$(bash "$TOOL_SANDBOX" --cgroup-base 2>/dev/null || true)"
+  fi
+  CGROUP_BASE="${CGROUP_BASE%/}"
+}
+if [[ -n "$PRINT_CGROUP_BASE" ]]; then
+  _resolve_cgroup_base
+  echo "$CGROUP_BASE"
+  exit 0
+fi
+_resolve_cgroup_base
+
+if [[ $# -eq 0 ]]; then
+  echo "FATAL: no command specified" >&2
+  exit 1
+fi
+COMMAND=("$@")
+
+if [[ ! -d "$CWD" ]]; then
+  echo "agent-sandbox: working directory does not exist: $CWD" >&2
+  exit 1
+fi
+
+# --- Build bwrap arguments ---
+declare -a BWRAP_ARGS=()
+declare -a _BIND_ORDER=()
+
+# Namespaces: user (mount ns needs it), ipc, uts.  Deliberately NOT pid, net
+# or cgroup — see the header.
+BWRAP_ARGS+=(--unshare-user --unshare-ipc --unshare-uts)
+
+# Minimal /dev, plus the two devices a daemon actually misses without them:
+# pty allocation (agents spawn interactive shells) and POSIX shm (JVM, node).
+if [[ "$DEV_MODE" == "full" ]]; then
+  BWRAP_ARGS+=(--dev-bind /dev /dev)
+else
+  BWRAP_ARGS+=(--dev /dev)
+  [[ -e /dev/pts ]] && BWRAP_ARGS+=(--dev-bind /dev/pts /dev/pts)
+  [[ -e /dev/shm ]] && BWRAP_ARGS+=(--dev-bind /dev/shm /dev/shm)
+fi
+# /proc is the host's: no pid namespace here, and a fresh procfs cannot be
+# mounted from an unprivileged userns that does not own the pid ns.
+if [[ -e /proc ]]; then
+  BWRAP_ARGS+=(--dev-bind /proc /proc)
+fi
+
+# Scratch space.  Calls inherit these mounts (--inherit), so /tmp is shared
+# between the agent's own write tool and its shell calls.
+BWRAP_ARGS+=(--tmpfs /tmp --tmpfs /var/tmp)
+
+# System paths, read-only.
+if [[ -z "$NO_DEFAULT_RO" ]]; then
+  for p in /nix /run/current-system /run/wrappers /bin /usr /etc; do
+    if [[ -d "$p" ]] || [[ -L "$p" ]]; then
+      BWRAP_ARGS+=(--ro-bind "$p" "$p")
+    fi
+  done
+fi
+# NOTE: ~/.nix-profile is bound further down, in the sorted whitelist: it
+# lives under $HOME, and $HOME is replaced by a tmpfs below — a bind emitted
+# before that line would simply be covered by it.
+
+# The real $HOME becomes an empty scratch directory: anything the profile
+# does not bind simply is not there, and `rm -rf ~` is a no-op.
+if [[ "$HOME_TMPFS" == "1" && -d "${HOME}" && "$HOME" != "/" ]]; then
+  BWRAP_ARGS+=(--tmpfs "$HOME")
+fi
+
+# ~/.nix-profile is what PATH resolves `opencode`, `bwrap`, `ts-exec` through;
+# the tmpfs above hides it, so bind the resolved store path back to the
+# symlink location (after the tmpfs, before the sorted whitelist).
+_prof="$(readlink -f "${HOME}/.nix-profile" 2>/dev/null || true)"
+[[ -n "$_prof" ]] || _prof="$(readlink -f "/nix/var/nix/profiles/per-user/${USER}/profile" 2>/dev/null || true)"
+if [[ -n "$_prof" && -d "$_prof" && -d "${HOME}" ]]; then
+  BWRAP_ARGS+=(--ro-bind "$_prof" "${HOME}/.nix-profile")
+fi
+
+# Whitelist binds, parent-first so that an ro entry inside an rw tree (or the
+# other way around) ends up exactly as written.  /sys is here because the JVM
+# reads cgroup/cpu topology; the delegated subtree is re-mounted rw on top.
+# True when PATH is the cwd or any `rw` mount, or lies inside one.  A read-only
+# bind there must be dropped: binds are applied parent-first, so an `ro` at or
+# below an `rw` path lands last and silently takes write access away — exactly
+# what happened when the script's own tree ($_self_dir) was also the cwd.
+_covered_by_rw() { # path
+  local p="${1%/}" m
+  for m in "$CWD" "${RW_MOUNTS[@]}"; do
+    m="${m%/}"
+    [[ -z "$m" ]] && continue
+    case "$p/" in "$m"/*) return 0 ;; esac
+  done
+  return 1
+}
+_bind_add() { # kind(0=rw,1=ro), path
+  if [[ "$1" == "1" ]] && _covered_by_rw "$2"; then return 0; fi
+  _BIND_ORDER+=("$(printf '%03d\t%s\t%s' \
+    "$(printf '%s' "$2" | awk -F/ '{print NF}')" "$1" "$2")")
+}
+_bind_add 0 "$CWD"
+for p in "${RW_MOUNTS[@]}"; do _bind_add 0 "$p"; done
+for p in "${RO_MOUNTS[@]}"; do _bind_add 1 "$p"; done
+if [[ -e /sys && "$NO_DEFAULT_RO" != "1" ]]; then
+  _bind_add 1 /sys
+fi
+if [[ -n "$XDG_RUNTIME_DIR" && -d "$XDG_RUNTIME_DIR" ]]; then
+  _bind_add 0 "$XDG_RUNTIME_DIR"
+fi
+# The tool-call plumbing must exist inside, or SHELL=sandbox-shell dies on a
+# missing file in every call: the wrappers (normally ~/bin), the tree they
+# were launched from, the directory $SHELL points into, and the tool-sandbox
+# config (read on EVERY call; keep it ro — it is trusted input).
+for d in "$HOME/bin" "$_self_dir"; do
+  [[ -d "$d" ]] && _bind_add 1 "$d"
+done
+if [[ -n "${SHELL:-}" ]]; then
+  case "$(dirname "$SHELL")" in
+    /bin|/usr/bin|/run/current-system/sw/bin|/) ;;
+    *) [[ -d "$(dirname "$SHELL")" ]] && _bind_add 1 "$(dirname "$SHELL")" ;;
+  esac
+fi
+for d in "$HOME/.config/tool-sandbox" \
+         "$(dirname "${TOOL_SANDBOX_CONFIG:-}")"; do
+  [[ -n "$d" && "$d" != "/" && "$d" != "." && -d "$d" ]] && _bind_add 1 "$d"
+done
+if [[ -n "$CGROUP_BASE" && -d "$CGROUP_BASE" ]]; then
+  _bind_add 0 "$CGROUP_BASE"
+elif [[ -n "$CGROUP_BASE" ]]; then
+  echo "agent-sandbox: WARN cgroup subtree not found: $CGROUP_BASE" >&2
+  echo "agent-sandbox:   run tool-sandbox-init once; tool calls will fail otherwise" >&2
+fi
+
+while IFS=$'\t' read -r _d _k _p; do
+  [[ -n "$_p" ]] || continue
+  if [[ "$_k" == "0" ]]; then
+    BWRAP_ARGS+=(--bind "$_p" "$_p")
+  else
+    BWRAP_ARGS+=(--ro-bind "$_p" "$_p")
+  fi
+done < <(printf '%s\n' "${_BIND_ORDER[@]}" | LC_ALL=C sort -t$'\t' -k1,1 -k2,2)
+
+BWRAP_ARGS+=(--chdir "$CWD")
+
+# --- Environment ---
+# bwrap inherits the environment unless --clearenv is given, so API keys,
+# PATH and the profile variables pass through untouched.  The one variable
+# WE must set decides what a tool call does inside this sandbox.
+if [[ "$CALLS" == "inherit" ]]; then
+  BWRAP_ARGS+=(--setenv TOOL_SANDBOX_INHERIT 1)
+else
+  BWRAP_ARGS+=(--setenv TOOL_SANDBOX_INHERIT 0)
+fi
+BWRAP_ARGS+=(--die-with-parent)
+
+# A daemon started without sandbox-shell still works, but its calls would be
+# plain shells — say so once instead of letting it pass for isolation.
+case "${SHELL:-}" in
+  */sandbox-shell) ;;
+  *) echo "agent-sandbox: NOTE SHELL='${SHELL:-}' — tool calls will NOT be sandboxed" >&2 ;;
+esac
+
+exec "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"

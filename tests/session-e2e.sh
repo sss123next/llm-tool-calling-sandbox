@@ -9,7 +9,7 @@ TSB="bash $PROJ/tool-sandbox"
 TS="$TSB --session=e2e"
 CG=$($TSB --cgroup-base)
 W=${XDG_RUNTIME_DIR:-/tmp}/e2e-w; rm -rf $W; mkdir -p $W
-cd $W
+cd "$W" || exit 1
 fail=0
 chk(){ local name=$1 want=$2 got=$3
   if [[ "$got" == *"$want"* ]]; then echo "  OK   $name"; else echo "  FAIL $name: want[$want] got[$got]"; fail=1; fi; }
@@ -145,5 +145,8 @@ echo "--- 11. повторный stop идемпотентен ---"
 bash $PROJ/tool-sandbox --kill-session=e2e; rc=$?
 [[ $rc == 0 || $rc == 1 ]] && echo "  OK   rc=$rc (без падения)" || { echo "  FAIL rc=$rc"; fail=1; }
 bash $PROJ/tool-sandbox --kill-session=e2e >/dev/null 2>&1
+# --kill-session removes the socket and the shared /tmp, not the master's log;
+# a test must not leave its diagnostics behind in a real user's runtime dir.
+rm -f "${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions/"{e2e,e2eb,sweep}.log
 rm -rf $W
 [[ $fail == 0 ]] && echo "E2E PASS" || echo "E2E FAIL"

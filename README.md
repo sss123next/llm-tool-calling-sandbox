@@ -1,4 +1,4 @@
-# tool-sandbox — Two-tier sandbox for LLM tool call isolation
+# tool-sandbox — Layered sandbox for LLM tool call isolation
 
 **English** · [Русский](README.ru.md) · [中文](README.zh.md)
 
@@ -13,6 +13,13 @@ Each tool call runs inside a **bubblewrap** container with PID, IPC, UTS, and
 with explicit resource limits, and cleaned up automatically on exit.  An
 optional **shared PID namespace per session** (`ts-exec`) lets dev servers and
 watchers survive across tool calls while keeping per-call isolation.
+
+An optional third layer, **`agent-sandbox`**, puts the agent *daemon* itself
+behind the same filesystem whitelist (real `$HOME` replaced by a tmpfs, the
+project mounted read-write, configs read-only), and tool calls then **inherit**
+that filesystem instead of building their own — so the agent's built-in
+read/write tools and its shell calls finally see byte-for-byte the same files,
+`/tmp` included.  See *Tier 0 — the agent itself*.
 
 ## Why this, when the agent already ships a sandbox?
 
@@ -89,13 +96,14 @@ inside them — hence `make -j64` against a 6-core quota (fixed by exporting
 ```
 LLM wrapper (opencode / qwen / dsh)
   └─ systemd-run --scope -p MemoryMax=2G -p CPUQuota=200%
-       ├─ daemon process (HTTP + LLM API calls only)
-       ├─ ACP workspace bridge (if applicable)
-       └─ spawns tool call → sandbox-shell → tool-sandbox
-                                        │
-                                        ▼
-                               bwrap + leaf cgroup (ts-xxxxx)
-                               under pool/ ← 16 GB, 6 cores, 4096 PIDs
+       └─ agent-sandbox  (mount ns: $HOME=tmpfs, cwd rw, profile ro/rw)
+            ├─ daemon process (HTTP + LLM API calls, built-in file tools)
+            ├─ ACP workspace bridge (if applicable)
+            └─ spawns tool call → sandbox-shell → tool-sandbox --inherit
+                                                 │
+                                                 ▼
+                                        bwrap + leaf cgroup (ts-xxxxx)
+                                        under pool/ ← 16 GB, 6 cores, 4096 PIDs
 ```
 
 **Tier 1 — Wrapper limits** (systemd scope, per-service): the daemon itself
@@ -136,6 +144,68 @@ Two corollaries to remember:
 2. **`cpu.max` is `"<quota> <period>"` in microseconds**: `N` cores =
    `N*100000 100000`.  `60000 100000` is **0.6 cores**, not 6.
 
+### Tier 0 — the agent itself (`agent-sandbox`)
+
+Tiers 1 and 2 bound the daemon's *resources* and its *tool calls*.  The daemon
+process itself — and with it the built-in `read`/`write`/`edit`/`glob`/`grep`
+tools, the LSP servers it spawns, and every path those resolve — used to run
+with the full `$HOME`: `rm -rf ~` typed into a file tool was a real command,
+and `~/.ssh` was one `read` away from an LLM.  `agent-sandbox` closes that gap
+with the same instrument the calls already use.
+
+It runs the daemon under one mount namespace:
+
+```
+cwd (the project)                     rw   always
+$HOME/git                             rw   from the profile (web agents open projects here)
+~/.local/share/opencode               rw   session DB, auth, caches (profile)
+~/.config/opencode                    ro   rules, MCP servers, model list (profile)
+/nix /etc /usr /bin /run/current-system  ro
+$HOME (everything else)               —    empty tmpfs
+/run/user/$UID                        rw   sessions, ssh-agent, sockets
+tool-call config ro/rw paths          as written  imported (calls_config, on by default)
+/sys (and .../tool-sandbox below it)  ro / the delegated subtree rw
+/tmp, /var/tmp                        tmpfs
+```
+
+No PID, network or cgroup namespace is unshared: a daemon needs its LLM API
+and its LSP children, has no pid 1 to reap zombies, and the cgroup subtree it
+must address has to stay the real one.  Protecting the user session from a
+tool call is still the call's job — it keeps a private pid namespace.
+
+**The two layers share one filesystem.**  `agent-sandbox` exports
+`TOOL_SANDBOX_INHERIT=1`; `tool-sandbox` then skips its own whitelist entirely
+(`--dev-bind / /`) and adds only what a call must add: the pid namespace with
+a fresh `/proc` and the leaf cgroup.  That is what makes the built-in file
+tools and the shell see the same project, the same `/tmp` and the same config
+— two separate mount namespaces could never share `/tmp`, which is why the
+older "keep scratch in the cwd" advice existed.  `--calls=remount` in the
+profile restores the old behaviour (each call builds its own whitelist).
+
+Write zones are configuration, not policy: the daemon's profile
+(`~/.config/tool-sandbox/agent-<name>.conf`, see `profiles/`) lists `ro` and
+`rw` paths with exactly the syntax of the tool-call config, re-read on every
+start.  `ro` is **not** "safe": the agent can read a read-only path, so never
+list `~/.ssh`, `~/.gnupg` or all of `~/.config` — git push needs the ssh-agent
+socket under `/run/user/$UID`, not the private keys.
+
+**Tool-call paths are imported, not duplicated.**  The daemon's namespace is
+the outer bound: a call inherits it, and a nested `tool-sandbox` cannot bind a
+path the daemon cannot see.  So `agent-sandbox` also reads the *tool-call*
+config (`~/.config/tool-sandbox/config`, or `$TOOL_SANDBOX_CONFIG`) and
+imports its `ro`/`rw` paths — otherwise `rw = ~/.gnupg` or `ro = ~/Downloads`
+works in an unwrapped shell and silently disappears under the daemon,
+together with the GPG socket that lives there.  Limits and every other key
+stay per-call.  `calls_config = 0` (or `--no-calls-config`) turns the import
+off when the two policies must differ; the daemon always binds the config's
+own directory read-only, so a call can still read it.
+
+What does break, and is worth knowing before blaming the sandbox: global
+installs (`npm i -g`, `cargo install`) into a tmpfs `$HOME`, files the agent
+is asked to touch outside the profile, and any tool whose config lives in a
+dotfile you did not list.  Each of those is one `rw`/`ro` line — the point is
+that it is a line you wrote.
+
 ## Files
 
 | File | Purpose |
@@ -144,11 +214,13 @@ Two corollaries to remember:
 | `tool-sandbox-init` | One-time setup: creates hierarchy, sets pool limits, clears base limits, enables controllers (`--cgroup-base` prints the path it resolved) |
 | `tool-sandbox-init.service` | systemd user unit to run `tool-sandbox-init` at boot |
 | `sandbox-shell` | Shell wrapper that translates `SHELL` env var into `tool-sandbox` invocations |
+| `agent-sandbox` | Launcher for the **daemon**: mount-ns whitelist (`$HOME`→tmpfs, cwd rw, profile ro/rw), exports `TOOL_SANDBOX_INHERIT=1` so calls share that filesystem |
+| `profiles/` | Per-agent `agent-sandbox` profiles (`agent-opencode.conf`, `agent-qwen.conf`, `agent-dsh.conf`, generic `agent.conf`) — copy to `~/.config/tool-sandbox/` |
 | `ts-exec.rs` | Single-file, zero-dependency Rust daemon: shared PID-ns per session. Build: `bash build.sh` (nix dev shell, plain `rustc`, static) |
 | `build.sh` / `ts-exec-dev.nix` | Build ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`; static, portable binary) |
 | `flake.nix` / `ts-exec-pkg.nix` | Install ts-exec: `nix profile add .#ts-exec`, `nix develop`, and an overlay for NixOS (`overlays.default`, `x86_64-linux` only) |
-| `tests/` | `cgroup-base-test.sh`, `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh` |
-| `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Launch agents with sandbox + session (systemd scope, `SHELL=sandbox-shell`) |
+| `tests/` | `cgroup-base-test.sh`, `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh`, `agent-sandbox-test.sh`, `inherit-test.sh` |
+| `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Launch agents with sandbox + session (systemd scope, `agent-sandbox`, `SHELL=sandbox-shell`) |
 | `LICENSE` | GPL-3.0-or-later (full text) |
 | `patches/qwen-code/`, `patches/dsh/` | Reference copies of downstream agent patches (see *Downstream patches*) |
 | `README.md` / `README.ru.md` / `README.zh.md` | This file and its translations |
@@ -164,7 +236,10 @@ path; `CGROUP_BASE=…` (or config `cgroup_base = …`) overrides it.
 
 ```bash
 # 1. Install scripts (exec-capable filesystem)
-install -m755 tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
+install -m755 tool-sandbox tool-sandbox-init sandbox-shell agent-sandbox start-*.sh ~/bin/
+
+# 1b. Per-agent write zones (ro/rw paths for the daemon itself)
+install -Dm644 profiles/agent-*.conf ~/.config/tool-sandbox/
 
 # 2. Start the pool (also at every boot)
 mkdir -p ~/.config/systemd/user
@@ -331,6 +406,7 @@ Read by `sandbox-shell` (set them before launching the wrapper):
 | `SANDBOX_SHELL_NO_POOL` | not set | `1` = bypass the shared pool |
 | `SANDBOX_SHELL_TS` | search `$PATH`, `~/bin` | Path to the `tool-sandbox` script |
 | `TOOL_SANDBOX_SESSION` | empty | Session name: every call runs in that shared PID ns |
+| `TOOL_SANDBOX_INHERIT` | empty | `1` = the caller already owns the filesystem (`agent-sandbox`): mount nothing, add only the pid ns and the leaf cgroup |
 | `TOOL_SANDBOX_CONFIG` | (see above) | Config file path; empty disables |
 | `TOOL_SANDBOX_NO_ANCESTOR_REPAIR` | not set | `1` = disable ancestor limit self-repair |
 | `TS_EXEC` | see resolution | Path to the `ts-exec` binary |
@@ -344,8 +420,18 @@ Read by `sandbox-shell` (set them before launching the wrapper):
 the resolved cgroup subtree and exit; `--cgroup-base=PATH` sets it),
 `--tmpfs=PATH` (extra tmpfs mount), `--shared-tmp` / `--private-tmp` (share
 `/tmp`+`/var/tmp` across a session's calls, which is the default there, or
-give each call a fresh tmpfs).
+give each call a fresh tmpfs), `--inherit` (caller already sandboxed; see
+*Tier 0*).
 `tool-sandbox --help` prints the full list.
+
+`agent-sandbox [options] -- command …`:
+`--config=PATH` (profile; default `$XDG_CONFIG_HOME/tool-sandbox/agent.conf`,
+env `TOOL_SANDBOX_AGENT_CONFIG`), `--rw=PATH`, `--ro=PATH`, `--cwd=DIR`,
+`--calls=inherit|remount`, `--calls-config` / `--no-calls-config` (import or
+not the tool-call config's `ro`/`rw` paths), `--home-tmpfs` / `--no-home-tmpfs`,
+`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`.
+Its profile uses the same `key = value` syntax: `ro`, `rw`, `calls`,
+`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`.
 
 ### Pool limits
 
@@ -481,11 +567,11 @@ to, so delete it yourself if that bothers you.
   between two of them, which is why `start-*.sh` generate a unique name per
   instance instead of a constant one.
 - The sandbox's `/tmp` is not the *host's* `/tmp`, and no session name changes
-  that: the agent's own file tools (read/write/edit) run outside the sandbox and
-  write to the host `/tmp`, a different filesystem.  Crossing that boundary is
-  a bind, not a name: use the working directory (always bound rw) or an explicit
-  `rw = $HOME/.cache/sandbox-scratch` in the config, and have the agent put
-  scratch there instead of `/tmp`.
+  that.  Without `agent-sandbox` the agent's own file tools (read/write/edit)
+  run outside the sandbox and write to the host `/tmp`, a different filesystem;
+  crossing that boundary is a bind, not a name.  Under `agent-sandbox`
+  (default `--calls=inherit`) the call inherits the daemon's filesystem, so
+  `/tmp` is one directory for both and the problem disappears.
 
 **Architecture.** A per-session `ts-exec master` (static, zero-dependency
 Rust, next to `tool-sandbox`) owns the namespace:
@@ -568,7 +654,11 @@ mitigated by design:
 | `pgrep -f` finds "processes" that don't exist | It matches the wrapper shell whose cmdline contains the pattern; inside bwrap `/proc/PID/cgroup` reads `/` | Read the leaf's `cgroup.procs` from the host side instead |
 | `cannot create cgroup …/tool-sandbox/pool`, or the pool exists but nothing is limited | The delegated subtree is per-**uid** (`user-<uid>.slice/user@<uid>.service`); assuming a fixed one put one user's pool where another user's never is — and a wrong path is not an error, just a missing pool | Resolved from the running uid (`tool-sandbox --cgroup-base` shows it; inside a user namespace the outer uid comes from `uid_map`, since `id -u` reads 0 there). Set `CGROUP_BASE` or config `cgroup_base` for a non-standard slice |
 | `/run/user/$UID` filling up, or a session's `/tmp` full of someone else's scratch | A session's shared `/tmp` lives there and outlives calls by design; `mem`/`memory.max` do not bound tmpfs. | Look with `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp`, tear dead sessions down with `--kill-session` (a session that starts sweeps the directories whose master is gone) |
-| The agent's own write/edit tool left a file in `/tmp` and the tool call cannot see it (or the reverse) | The agent's file tools run **outside** the sandbox and touch the host `/tmp`; the call runs inside bwrap with a `/tmp` of its own (a session's shared tmpfs, or a private one). No session name crosses a mount namespace | Keep scratch where both sides reach it: the working directory (always bound rw) or config `rw = /abs/dir`. To share `/tmp` *between calls*, use `--session=NAME` / `TOOL_SANDBOX_SESSION=NAME` (see *Shared PID-ns sessions*) |
+| The agent's own write/edit tool left a file in `/tmp` and the tool call cannot see it (or the reverse) | Two mount namespaces never share `/tmp`: the call's `/tmp` is a session tmpfs or a private one. **Only** possible without `agent-sandbox`, or with `--calls=remount` | Run the daemon under `agent-sandbox` (the default `--calls=inherit` makes `/tmp` the daemon's own `/tmp`, no name needed). Otherwise keep scratch where both sides reach it: the cwd (always bound rw) or config `rw = /abs/dir` |
+| The daemon sees a whitelisted path but the tool call does not (`~/.ssh`, a second checkout) | The path is only in the agent profile, not in the call's config — in `remount` mode the call rebuilds its own whitelist from `tool-sandbox`'s config | With `agent-sandbox` (inherit) this cannot happen: both see one filesystem. In remount mode add the path to `~/.config/tool-sandbox/config` |
+| Every call dies with `cannot create cgroup …` once the daemon is sandboxed | The delegated cgroup subtree is not bound read-write into the daemon's mount ns (or `tool-sandbox-init` never ran) | `agent-sandbox` binds it automatically when it exists and warns otherwise; run `tool-sandbox-init` once on the host, and check `agent-sandbox --cgroup-base` |
+| The agent "forgot" its session DB / auth after a restart | `$HOME` is a tmpfs; the agent's state directory is not in the profile | Add `rw = ~/.local/share/<agent>` (or the equivalent) to the profile — see `profiles/` |
+| `npm i -g`, `cargo install`, `pip install --user` succeed but vanish | They write into the tmpfs `$HOME` that replaces the real one | Install into the project (`.venv`, `node_modules`, `target/`) or add the exact prefix to the profile |
 | In a `--session` wrapper **every** tool call dies with `bwrap: --setenv takes two arguments`, while read/write tools keep working | bwrap never got its whole argv: the pre-v2 `RUN` payload delimited argv with `\0\0`, so it was **silently truncated at the first empty element** — and a bare `--env=K=` is exactly `--setenv K ""`. `sandbox-shell` sent `--env=OPENCODE_TERMINAL=` whenever that variable was unset, so any launcher other than opencode (which exports it) killed its own session at the first call | `RUN` payload v2 carries element counts (see `ts-exec.rs`); the client probes the master with `PING` and either uses the legacy encoding or refuses loudly, and `sandbox-shell` no longer forwards empty values. Sessions started by an old binary must be recreated: `tool-sandbox --kill-session=NAME` |
 
 Diagnosing throttling — walk the ancestor chain and read the counters:

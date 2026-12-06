@@ -1,4 +1,4 @@
-# tool-sandbox — 用于隔离 LLM 工具调用的两级沙箱
+# tool-sandbox — 用于隔离 LLM 工具调用的分层沙箱
 
 [English](README.md) · [Русский](README.ru.md) · **中文**
 
@@ -12,6 +12,11 @@ cgroup + 命名空间环境中。
 网络命名空间隔离，并挂在属于自己的 **cgroup v2 叶子节点**上，带有明确的资源
 上限，退出时自动清理。可选的**每会话共享 PID 命名空间**（`ts-exec`）让开发
 服务器和 watcher 能够跨多次工具调用存活，同时保留逐次调用的隔离性。
+
+可选的第三层 **`agent-sandbox`** 把智能体**守护进程本身**放到同一份文件系统
+白名单之后（真实 `$HOME` 换成 tmpfs、项目以 rw 挂载、配置只读），工具调用则
+**继承**这份文件系统，而不是另建一套——智能体内置的 read/write 工具与 shell
+调用终于看到逐字节相同的文件，包括 `/tmp`。见*第 0 级 —— 守护进程本身*。
 
 ## 智能体不是自带沙箱吗，为什么还需要这个？
 
@@ -75,13 +80,14 @@ N 套模式，都得学会、手动对齐，并在每次上游重写之后重新
 ```
 LLM wrapper (opencode / qwen / dsh)
   └─ systemd-run --scope -p MemoryMax=2G -p CPUQuota=200%
-       ├─ daemon process (HTTP + LLM API calls only)
-       ├─ ACP workspace bridge (if applicable)
-       └─ spawns tool call → sandbox-shell → tool-sandbox
-                                         │
-                                         ▼
-                                bwrap + leaf cgroup (ts-xxxxx)
-                                under pool/ ← 16 GB, 6 cores, 4096 PIDs
+       └─ agent-sandbox  (mount ns: $HOME=tmpfs, cwd rw, profile ro/rw)
+            ├─ daemon process (HTTP + LLM API calls, built-in file tools)
+            ├─ ACP workspace bridge (if applicable)
+            └─ spawns tool call → sandbox-shell → tool-sandbox --inherit
+                                                 │
+                                                 ▼
+                                        bwrap + leaf cgroup (ts-xxxxx)
+                                        under pool/ ← 16 GB, 6 cores, 4096 PIDs
 ```
 
 **第 1 级 —— wrapper 的上限**（systemd scope，按服务）：守护进程本身只获得很低的
@@ -118,6 +124,59 @@ wrapper 的 2G 不再约束它。
 2. **`cpu.max` 的格式是 `"<quota> <period>"`，单位为微秒**：`N` 核 =
    `N*100000 100000`。`60000 100000` 是 **0.6 核**，不是 6 核。
 
+### 第 0 级 —— 守护进程本身（`agent-sandbox`）
+
+第 1、2 级约束的是守护进程的*资源*和它的*工具调用*。守护进程自身——连同内置的
+`read`/`write`/`edit`/`glob`/`grep`、它派生的 LSP 服务器，以及这些进程解析到的
+所有路径——一直运行在完整的 `$HOME` 之下：在文件工具里敲下 `rm -rf ~` 就是真题，
+而 `~/.ssh` 距离 LLM 只有一次 `read`。`agent-sandbox` 用调用层已有的同一件工具
+补上这个缺口。
+
+它在唯一的 mount namespace 里启动守护进程：
+
+```
+cwd（项目）                             rw   始终
+$HOME/git                               rw   来自 profile（Web 端从这里打开项目）
+~/.local/share/opencode                 rw   会话库、auth、缓存（profile）
+~/.config/opencode                      ro   规则、MCP 服务器、模型列表（profile）
+/nix /etc /usr /bin /run/current-system ro
+$HOME（其余全部）                       —    空 tmpfs
+/run/user/$UID                          rw   会话、ssh-agent、套接字
+工具调用配置中的 ro/rw 路径            按原样  导入（calls_config）
+/sys（其中 .../tool-sandbox）           ro / 委派子树 rw
+/tmp、/var/tmp                          tmpfs
+```
+
+PID、网络与 cgroup 命名空间**不**隔离：守护进程需要 LLM API 和 LSP 子进程，
+没有 pid 1 来回收僵尸进程，而它必须寻址的 cgroup 子树必须保持真实路径。保护
+用户会话不被工具调用波及仍是调用层的职责——调用依然拥有自己的 PID 命名空间。
+
+**两层共享同一份文件系统。** `agent-sandbox` 导出 `TOOL_SANDBOX_INHERIT=1`；
+`tool-sandbox` 于是完全跳过自己的白名单（`--dev-bind / /`），只添加调用必须添加
+的东西：带新 `/proc` 的 PID 命名空间和叶子 cgroup。正因如此，内置文件工具与 shell
+看到同一个项目、同一个 `/tmp`、同一份配置——两个不同的 mount namespace 永远无法
+共享 `/tmp`，这正是旧建议“把临时内容放在 cwd”的由来。profile 里的
+`--calls=remount` 会恢复旧行为（每次调用自建白名单）。
+
+写入区是配置，不是策略：守护进程的 profile
+（`~/.config/tool-sandbox/agent-<name>.conf`，见 `profiles/`）用与工具调用配置
+完全相同的语法列出 `ro`/`rw` 路径，每次启动重新读取。`ro` **不等于**“安全”：
+只读路径智能体照样能读，所以不要把 `~/.ssh`、`~/.gnupg` 或整个 `~/.config` 列进去
+——git push 需要的是 `/run/user/$UID` 下的 ssh-agent 套接字，不是私钥。
+
+**工具调用配置里的路径是导入的，不是重复声明的。** 守护进程的命名空间是外层边界：
+调用继承它，嵌套的 `tool-sandbox` 无法挂载守护进程看不见的路径。因此
+`agent-sandbox` 也会读取*工具调用*配置（`~/.config/tool-sandbox/config` 或
+`$TOOL_SANDBOX_CONFIG`）并导入其中的 `ro`/`rw` 路径——否则 `rw = ~/.gnupg` 或
+`ro = ~/Downloads` 在普通 shell 里有效，到了守护进程下却连同其中的 GPG 套接字一起
+悄悄消失。限额及其他键仍然只在调用层。当两份策略必须不同时，用
+`calls_config = 0`（或 `--no-calls-config`）关闭导入；配置自身所在目录始终以只读
+方式挂载，调用仍可读取它。
+
+确实会坏的地方（在指责沙箱之前值得知道）：装进 tmpfs `$HOME` 的全局安装
+（`npm i -g`、`cargo install`）、被要求改动 profile 之外文件的场景，以及任何把配置
+放在你没列出的 dotfile 里的工具。每一种都只是一行 `rw`/`ro`——重点在于这行是你写的。
+
 ## 文件
 
 | 文件 | 用途 |
@@ -126,11 +185,13 @@ wrapper 的 2G 不再约束它。
 | `tool-sandbox-init` | 一次性初始化：创建层级结构，设置池限额，清除基础节点限额，启用控制器（`--cgroup-base` 打印解析出的路径） |
 | `tool-sandbox-init.service` | 开机运行 `tool-sandbox-init` 的 systemd user unit |
 | `sandbox-shell` | shell 包装器，把 `SHELL` 环境变量转换为对 `tool-sandbox` 的调用 |
+| `agent-sandbox` | **守护进程**的启动器：mount-ns 白名单（`$HOME`→tmpfs、cwd rw、profile ro/rw），导出 `TOOL_SANDBOX_INHERIT=1` 让调用继承这份文件系统 |
+| `profiles/` | 每个智能体的 `agent-sandbox` profile（`agent-opencode.conf`、`agent-qwen.conf`、`agent-dsh.conf`、通用 `agent.conf`）——复制到 `~/.config/tool-sandbox/` |
 | `ts-exec.rs` | 单文件、零依赖的 Rust 守护进程：每会话共享 PID 命名空间。构建：`bash build.sh`（nix dev shell，纯 `rustc`，静态链接） |
 | `build.sh` / `ts-exec-dev.nix` | 构建 ts-exec（`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`；静态、可移植二进制） |
 | `flake.nix` / `ts-exec-pkg.nix` | 安装 ts-exec：`nix profile add .#ts-exec`、`nix develop`，以及供 NixOS 使用的 overlay（`overlays.default`，仅 `x86_64-linux`） |
-| `tests/` | `cgroup-base-test.sh`、`config-test.sh`、`session-e2e.sh`、`ts-exec-smoke.sh` |
-| `start-opencode-web.sh`、`start-qwen.sh`、`start-dsh-web.sh` | 以沙箱 + 会话方式启动代理（systemd scope，`SHELL=sandbox-shell`） |
+| `tests/` | `cgroup-base-test.sh`、`config-test.sh`、`session-e2e.sh`、`ts-exec-smoke.sh`、`agent-sandbox-test.sh`、`inherit-test.sh` |
+| `start-opencode-web.sh`、`start-qwen.sh`、`start-dsh-web.sh` | 以沙箱 + 会话方式启动代理（systemd scope、`agent-sandbox`、`SHELL=sandbox-shell`） |
 | `LICENSE` | GPL-3.0-or-later（完整文本） |
 | `patches/qwen-code/`、`patches/dsh/` | 下游代理补丁的参考副本（见*下游补丁*） |
 | `README.md` / `README.ru.md` / `README.zh.md` | 本文件及其译文 |
@@ -146,7 +207,10 @@ wrapper 的 2G 不再约束它。
 
 ```bash
 # 1. 安装脚本（必须位于可执行的文件系统上）
-install -m755 tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
+install -m755 tool-sandbox tool-sandbox-init sandbox-shell agent-sandbox start-*.sh ~/bin/
+
+# 1b. 每个智能体的写入区（守护进程自身的 ro/rw 路径）
+install -Dm644 profiles/agent-*.conf ~/.config/tool-sandbox/
 
 # 2. 启动池（并在每次开机时启动）
 mkdir -p ~/.config/systemd/user
@@ -301,6 +365,7 @@ TOOL_SANDBOX_CONFIG= bash tool-sandbox -- true      # 空值：不使用配置
 | `SANDBOX_SHELL_NO_POOL` | 未设置 | `1` = 绕开共享池 |
 | `SANDBOX_SHELL_TS` | 在 `$PATH`、`~/bin` 中查找 | `tool-sandbox` 脚本的路径 |
 | `TOOL_SANDBOX_SESSION` | 空 | 会话名：每次调用都在该共享 PID 命名空间中运行 |
+| `TOOL_SANDBOX_INHERIT` | 空 | `1` = 调用者已持有文件系统（`agent-sandbox`）：不再挂载，只加 PID ns 与叶子 cgroup |
 | `TOOL_SANDBOX_CONFIG` | （见上文） | 配置文件路径；为空则禁用 |
 | `TOOL_SANDBOX_NO_ANCESTOR_REPAIR` | 未设置 | `1` = 禁用祖先限额自我修复 |
 | `TS_EXEC` | 见解析顺序 | `ts-exec` 二进制的路径 |
@@ -313,8 +378,18 @@ TOOL_SANDBOX_CONFIG= bash tool-sandbox -- true      # 空值：不使用配置
 `--no-x11`、`--session=NAME`、`--kill-session=NAME`、`--cgroup-base`（打印解析出
 的 cgroup 子树后退出；`--cgroup-base=PATH` 用于设置它）、`--tmpfs=PATH`（额外的
 tmpfs 挂载）、`--shared-tmp` / `--private-tmp`（在会话的多次调用之间共享
-`/tmp`+`/var/tmp`——在该场景下这就是默认行为——或为每次调用提供新的 tmpfs）。
+`/tmp`+`/var/tmp`——在该场景下这就是默认行为——或为每次调用提供新的 tmpfs）、
+`--inherit`（调用者已在沙箱内；见*第 0 级*）。
 `tool-sandbox --help` 打印完整列表。
+
+`agent-sandbox [options] -- command …`：
+`--config=PATH`（profile；默认 `$XDG_CONFIG_HOME/tool-sandbox/agent.conf`，
+环境变量 `TOOL_SANDBOX_AGENT_CONFIG`）、`--rw=PATH`、`--ro=PATH`、`--cwd=DIR`、
+`--calls=inherit|remount`、`--calls-config` / `--no-calls-config`（导入/不导入
+工具调用配置中的 `ro`/`rw` 路径）、`--home-tmpfs` / `--no-home-tmpfs`、
+`--dev=minimal|full`、`--no-default-ro`、`--cgroup-base[=PATH]`。
+其 profile 使用同样的 `key = value` 语法：`ro`、`rw`、`calls`、`calls_config`、
+`home_tmpfs`、`dev`、`cgroup_base`、`no_default_ro`。
 
 ### 池限额
 
@@ -439,11 +514,11 @@ tool-sandbox --session=dev --private-tmp -- bash -c 'cat /tmp/x'      # 没有�
   `TOOL_SANDBOX_SESSION`，它们真的能看见、也能杀掉彼此的进程和临时文件：对同一个
   智能体的调用正合需要，在两个智能体之间则几乎总是错的，所以 `start-*.sh` 为每个
   实例生成唯一名字，而不是写死一个。
-- 沙箱的 `/tmp` 不是*宿主*的 `/tmp`，任何会话名都改变不了这一点：智能体自己的
-  文件工具（read/write/edit）运行在沙箱之外，写的是宿主 `/tmp`，那是另一个文件
-  系统。跨过这条边界靠的是 bind，不是名字：用工作目录（总是以 rw 挂载），或在配置里
-  显式写 `rw = $HOME/.cache/sandbox-scratch`，并让智能体把临时内容放到那里而不是
-  `/tmp`。
+- 沙箱的 `/tmp` 不是*宿主*的 `/tmp`，任何会话名都改变不了这一点。没有
+  `agent-sandbox` 时，智能体自己的文件工具（read/write/edit）运行在沙箱之外，
+  写的是宿主 `/tmp`，那是另一个文件系统；跨过这条边界靠的是 bind，不是名字。
+  在 `agent-sandbox` 下（默认 `--calls=inherit`），调用继承守护进程的文件系统，
+  `/tmp` 对两者是同一个目录，问题随之消失。
 
 **架构。** 每个会话有一个 `ts-exec master`（静态、零依赖的 Rust 程序，与
 `tool-sandbox` 放在一起），由它持有该命名空间：
@@ -521,7 +596,11 @@ cgroup + bwrap，以及 `ts-exec` 会话）无需在代理侧改任何配置即�
 | `pgrep -f` 找到并不存在的“进程” | 它匹配到了包装 shell（其 cmdline 含有该模式）；在 bwrap 内 `/proc/PID/cgroup` 读出来是 `/` | 改为主机侧读取叶子的 `cgroup.procs` |
 | `cannot create cgroup …/tool-sandbox/pool`，或者池存在但什么都没被限制 | 被委派的子树是按 **uid** 划分的（`user-<uid>.slice/user@<uid>.service`）；以为是固定路径，结果把某个用户的池建在另一个用户永远不会出现的地方——而且路径写错不算错误，只是“池不见了” | 由运行时的 uid 解析（`tool-sandbox --cgroup-base` 会显示；在 user namespace 内，外部 uid 取自 `uid_map`，因为那里 `id -u` 读到 0）。非标准 slice 请设置 `CGROUP_BASE` 或配置项 `cgroup_base` |
 | `/run/user/$UID` 被写满，或某会话的 `/tmp` 塞满了别人的临时文件 | 会话的共享 `/tmp` 就住在那里，并且按设计比单次调用更长寿；`mem`/`memory.max` 并不约束 tmpfs。 | 用 `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp` 查看，用 `--kill-session` 拆除已死的会话（新启动的会话会清扫那些 master 已消失的目录） |
-| 智能体自己的 write/edit 工具把文件放进 `/tmp`，工具调用却看不见它（反之亦然） | 智能体的文件工具运行在沙箱**之外**，动的是宿主的 `/tmp`；调用则在 bwrap 内运行，带着自己的 `/tmp`（会话的共享 tmpfs，或私有的）。任何会话名都穿不过 mount namespace 边界 | 把临时内容放在两侧都够得着的地方：工作目录（总是以 rw 挂载）或配置里的 `rw = /abs/dir`。要在**调用之间**共享 `/tmp`，请用 `--session=NAME` / `TOOL_SANDBOX_SESSION=NAME`（见*共享 PID 命名空间的会话*） |
+| 智能体自己的 write/edit 工具把文件放进 `/tmp`，工具调用却看不见它（反之亦然） | 两个 mount namespace 永远无法共享 `/tmp`：调用的 `/tmp` 是会话 tmpfs 或私有 tmpfs。**只有**在不用 `agent-sandbox` 或用 `--calls=remount` 时才会发生 | 用 `agent-sandbox` 启动守护进程（默认 `--calls=inherit` 让 `/tmp` 就是守护进程自己的 `/tmp`，无需会话名）。否则把临时内容放在两侧都够得着的地方：cwd（总是 rw）或配置里的 `rw = /abs/dir` |
+| 守护进程看得到某个白名单路径，工具调用却看不到（`~/.ssh`、第二个工作副本） | 该路径只写在智能体 profile 里，不在调用的配置里——`remount` 模式下调用会按 `tool-sandbox` 的配置重建白名单 | 用 `agent-sandbox`（inherit）时不会发生：两者看到同一份文件系统。`remount` 模式下把路径加进 `~/.config/tool-sandbox/config` |
+| 守护进程进沙箱后每次调用都报 `cannot create cgroup …` | 委派的 cgroup 子树没有以 rw 挂进守护进程的 mount ns（或 `tool-sandbox-init` 从未运行） | 子树存在时 `agent-sandbox` 会自动挂载，否则给出警告；先在宿主机运行一次 `tool-sandbox-init`，并用 `agent-sandbox --cgroup-base` 检查 |
+| 重启后智能体“忘了”会话库 / auth | `$HOME` 是 tmpfs，而智能体的状态目录不在 profile 里 | 在 profile 中加 `rw = ~/.local/share/<智能体>`（或等价路径）——见 `profiles/` |
+| `npm i -g`、`cargo install`、`pip install --user` 成功却随即消失 | 它们写进了替代真实 `$HOME` 的 tmpfs | 装进项目（`.venv`、`node_modules`、`target/`），或把确切的安装前缀加进 profile |
 | 在带 **`--session`** 的 wrapper 里**每一次**工具调用都以 `bwrap: --setenv takes two arguments` 失败，而 read/write 工具照常工作 | bwrap 从未拿到完整的 argv：v2 之前的 `RUN` 载荷用 `\0\0` 分隔 argv，于是它在**第一个空元素处被静默截断**——而光秃秃的 `--env=K=` 恰好就是 `--setenv K ""`。每当 `OPENCODE_TERMINAL` 未设置时，`sandbox-shell` 都会发出 `--env=OPENCODE_TERMINAL=`，因此除 opencode（它会导出该变量）之外的任何启动器，都会在第一次调用就杀掉自己的会话 | `RUN` 载荷 v2 携带元素个数（见 `ts-exec.rs`）；客户端先用 `PING` 探测 master，然后要么使用旧编码，要么明确拒绝，且 `sandbox-shell` 不再转发空值。由旧二进制建立的会话必须重建：`tool-sandbox --kill-session=NAME` |
 
 诊断限流——沿祖先链走一遍并读出计数器：

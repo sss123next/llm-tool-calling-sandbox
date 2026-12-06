@@ -61,7 +61,7 @@ m=$(cat $CG/c3/memory.max 2>&1)
 wait $P 2>/dev/null
 
 echo "--- 6. TOOL_SANDBOX_CONFIG='' отключает; env указывает файл ---"
-out=$(TOOL_SANDBOX_CONFIG= $TSB --cwd=$W -- /bin/sh -c : 2>&1)
+out=$(TOOL_SANDBOX_CONFIG='' $TSB --cwd=$W -- /bin/sh -c : 2>&1)
 [[ "$out" != *"unknown key"* ]] && echo "  OK   пустой env = конфиг выключен" || { echo "  FAIL"; fail=1; }
 out=$(TOOL_SANDBOX_CONFIG=$CFG $TSB --cwd=$W -- /bin/sh -c : 2>&1)
 chk "env-путь работает" "unknown key" "$out"

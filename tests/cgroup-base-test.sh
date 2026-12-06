@@ -73,7 +73,9 @@ chk "userns -> внешний uid 4321, не id -u" "user-4321.slice/user@4321.s
 echo "--- 3b. наш реальный /proc/self/cgroup (на хосте работает именно эта ветка) ---"
 self=$(awk -F: '$1=="0"{print $3; exit}' /proc/self/cgroup)
 if [[ "$self" == */user.slice/user-*.slice/user@*.service* ]]; then
-  want="user-${self##*user-}"; want="user-${want%%.*}.slice"
+  # NB: "user-" встречается в пути дважды (user-1000.slice), поэтому uid
+  # берём регуляркой, а не ${self##*user-} — тот даёт "user-user-1000.slice".
+  [[ "$self" =~ user-([0-9]+)\.slice ]] && want="user-${BASH_REMATCH[1]}.slice"
   chk "совпадает с собственным cgroup ($self)" "$want" "$got"
 else
   echo "  ---  (в cgroup ns: /proc/self/cgroup='$self', проверить нельзя)"
@@ -104,9 +106,15 @@ chk "ошибка говорит про CGROUP_BASE" "CGROUP_BASE" "$out"
 [[ $rc -ne 0 ]] && echo "  OK   не нулевой rc=$rc" || { echo "  FAIL rc=0 при неразрешимом пути"; fail=1; }
 
 echo "--- 8. расхождение XDG_RUNTIME_DIR и uid (sudo -u) видно глазами ---"
-out=$(XDG_RUNTIME_DIR=/run/user/9999 $TSB --cgroup-base 2>&1)
+# Ветка предупреждения достижима только когда cgroup-путь не прочитан
+# (cgroupns даёт "/"): поэтому подсовываем /proc, а не полагаемся на то,
+# где запущен тест — на хосте ветка 2 возвращается раньше и молчит.
+rm -rf $W/p8; mkdir -p $W/p8/self
+printf '0::/\n' > $W/p8/self/cgroup
+printf '%10s%11s%12s\n' 0 0 4294967295 > $W/p8/self/uid_map
+out=$(TOOL_SANDBOX_PROC=$W/p8 XDG_RUNTIME_DIR=/run/user/9999 $TSB --cgroup-base 2>&1)
 chk "предупреждение" "XDG_RUNTIME_DIR" "$out"
-chk "использован реальный uid" "user-$U.slice" "$out"
+chk "использован реальный uid" "user-$(id -u).slice" "$out"
 
 rm -rf $W
 [[ $fail == 0 ]] && echo "UID TEST PASS" || { echo "UID TEST FAIL"; exit 1; }

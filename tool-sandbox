@@ -29,6 +29,9 @@
 #   --cwd=DIR       Working directory (default: current)
 #   --name=NAME     Cgroup sub-name (auto: ts-<pid>-<random>)
 #   --no-net        Isolate network namespace (default: network enabled)
+#   --inherit       The caller already owns the filesystem (agent-sandbox):
+#                   inherit its mounts whole instead of building a whitelist;
+#                   only the private pid ns and the leaf cgroup are added.
 #   --x11           Force X11 forwarding (default: auto if DISPLAY + socket exist)
 #   --no-x11        Disable X11 forwarding
 #   --wayland       Force Wayland forwarding (default: auto if WAYLAND_DISPLAY + socket)
@@ -186,6 +189,12 @@ FORCE_DBUS=""
 SESSION=""
 KILL_SESSION=""
 PRINT_CGROUP_BASE=""
+# Set by agent-sandbox (or --inherit / config `inherit = 1`): the caller
+# already owns the filesystem, so this call must not re-mount anything.
+INHERIT=""
+case "${TOOL_SANDBOX_INHERIT:-}" in
+  1|true|yes|on) INHERIT="1" ;;
+esac
 # "" = auto (shared when there is a session), 1 = shared, 0 = private tmpfs
 SHARED_TMP=""
 
@@ -230,6 +239,11 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
       pids)     PIDS="$_val" ;;
       # env wins over the config file: it is the escape hatch of the moment
       cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
+      inherit)     case "$_val" in
+                     1|true|yes|on)  INHERIT="1" ;;
+                     0|false|no|off) INHERIT="" ;;
+                     *) echo "tool-sandbox: config: inherit wants 0/1, got '$_val'" >&2 ;;
+                   esac ;;
       shared_tmp)  case "$_val" in
                      1|true|yes|on)  SHARED_TMP="1" ;;
                      0|false|no|off) SHARED_TMP="0" ;;
@@ -256,6 +270,7 @@ while [[ $# -gt 0 ]]; do
     --cwd=*)        CWD="${1#*=}"; shift ;;
     --name=*)       NAME="${1#*=}"; shift ;;
     --no-net)       NO_NET="1"; shift ;;
+    --inherit)      INHERIT="1"; shift ;;
     --x11)          FORCE_X11="1"; shift ;;
     --no-x11)       FORCE_NO_X11="1"; shift ;;
     --wayland)      FORCE_WAYLAND="1"; shift ;;
@@ -290,6 +305,9 @@ while [[ $# -gt 0 ]]; do
       echo "                          ro/rw bind paths (default ~/.config/tool-sandbox/config)"
       echo "  --cgroup-base           print the cgroup subtree for this uid and exit"
       echo "                          (override: CGROUP_BASE, config cgroup_base)"
+      echo "  --inherit               caller is already sandboxed (agent-sandbox); inherit"
+      echo "                          its filesystem whole, add only pid ns + cgroup leaf"
+      echo "                          (env: TOOL_SANDBOX_INHERIT=1, config inherit = 1)"
       echo "See source for all options."
       exit 0
       ;;
@@ -454,21 +472,20 @@ ancestor_cores() { # cpu.max of $1 expressed in cores; empty when "max"
 }
 
 repair_ancestors() {
-  local n f cur want eff
-  for n in "$CGROUP_BASE"; do
-    [[ -d "$n" ]] || continue
-    for f in cpu.max memory.max memory.high pids.max; do
-      [[ -f "$n/$f" ]] || continue
-      cur="$(cat "$n/$f" 2>/dev/null || echo max)"
-      [[ "$cur" == "max" || "$cur" == "max "* ]] && continue
-      if [[ "$n" == "$CGROUP_POOL" ]]; then
-        echo "tool-sandbox: NOTE pool carries its intended limit $f='$cur'" >&2
-        continue
-      fi
-      echo max > "$n/$f" 2>/dev/null \
-        && echo "tool-sandbox: repaired stray ancestor limit $n/$f ('$cur' -> max)" >&2 \
-        || echo "tool-sandbox: WARN could not clear $n/$f (was '$cur')" >&2
-    done
+  local n f cur eff
+  n="$CGROUP_BASE"
+  [[ -d "$n" ]] || return 0
+  for f in cpu.max memory.max memory.high pids.max; do
+    [[ -f "$n/$f" ]] || continue
+    cur="$(cat "$n/$f" 2>/dev/null || echo max)"
+    [[ "$cur" == "max" || "$cur" == "max "* ]] && continue
+    if [[ "$n" == "$CGROUP_POOL" ]]; then
+      echo "tool-sandbox: NOTE pool carries its intended limit $f='$cur'" >&2
+      continue
+    fi
+    echo max > "$n/$f" 2>/dev/null \
+      && echo "tool-sandbox: repaired stray ancestor limit $n/$f ('$cur' -> max)" >&2 \
+      || echo "tool-sandbox: WARN could not clear $n/$f (was '$cur')" >&2
   done
   # Caps above our own subtree are somebody else's business — report only.
   eff="$(ancestor_cores "$(dirname "$(dirname "$CGROUP_BASE")")")"
@@ -568,6 +585,9 @@ trap cleanup INT TERM QUIT
 
 # --- Build bwrap arguments ---
 declare -a BWRAP_ARGS=()
+# Mount whitelist, built in full and only spliced into BWRAP_ARGS when the
+# call owns its mount namespace (i.e. NOT in --inherit mode).
+declare -a MOUNT_ARGS=()
 
 # Namespace isolation
 BWRAP_ARGS+=(--unshare-pid --unshare-ipc --unshare-uts)
@@ -579,10 +599,10 @@ if [[ -n "$NO_NET" ]]; then
 fi
 
 # New proc
-BWRAP_ARGS+=(--proc /proc)
+MOUNT_ARGS+=(--proc /proc)
 
 # Minimal dev
-BWRAP_ARGS+=(--dev /dev)
+MOUNT_ARGS+=(--dev /dev)
 
 # --- /tmp: shared for the session (default), or a private tmpfs per call ---
 # A session's /tmp is kept precisely because it is not per-call, so nothing
@@ -616,6 +636,9 @@ _ts_sweep_stale_tmp() {
 # owns the pid namespace: a session whose master is gone starts with an empty
 # /tmp, and --kill-session takes it out with the rest.  It is NOT bounded by
 # the pool's memory.max -- like any tmpfs, it is bounded by /run/user/$UID.
+# In inherit mode /tmp is already the daemon's /tmp: remounting it (shared or
+# private) would reintroduce exactly the divergence this mode exists to remove.
+if [[ -n "$INHERIT" ]]; then SHARED_TMP="0"; fi
 if [[ -z "$SHARED_TMP" ]]; then
   if [[ -n "$SESSION" ]]; then SHARED_TMP="1"; else SHARED_TMP="0"; fi
 fi
@@ -755,7 +778,21 @@ while IFS=$'\t' read -r _d _k _p; do
     BWRAP_ARGS+=(--ro-bind "$_p" "$_p")
   fi
 done < <(printf '%s\n' "${_BIND_ORDER[@]}" | LC_ALL=C sort -t$'\t' -k1,1 -k2,2)
-BWRAP_ARGS+=(--chdir "$CWD")
+MOUNT_ARGS+=(--chdir "$CWD")
+
+# --- Inherit mode: the caller is already inside a sandboxed agent ---
+# `agent-sandbox` (or any launcher that did the same) exports
+# TOOL_SANDBOX_INHERIT=1; its mount namespace *is* the whitelist, so a call
+# must not re-mount anything: the project, /tmp and the agent's own config
+# have to be byte-for-byte what the agent's read/write/edit tools see.  What a
+# call still adds is exactly what protects the session: a private pid ns with
+# its own /proc (so `pkill -f`, `kill -9 -1` and fork bombs stop at the
+# boundary) and its own leaf cgroup under the pool.
+if [[ -n "$INHERIT" ]]; then
+  BWRAP_ARGS+=(--dev-bind / / --proc /proc --chdir "$CWD")
+else
+  BWRAP_ARGS+=("${MOUNT_ARGS[@]}")
+fi
 
 # Environment
 if [[ -n "$CLEAN_ENV" ]]; then
@@ -820,7 +857,8 @@ if [[ -n "$SESSION" ]]; then
     # detach from this wrapper's systemd scope: live in the tool-sandbox pool
     _mcg="$CGROUP_POOL/master-$SESSION"
     mkdir -p "$_mcg" 2>/dev/null || true
-    echo "$_mp" > "$_mcg/cgroup.procs" 2>/dev/null || true
+    [[ -e "$_mcg/cgroup.procs" ]] \
+      && echo "$_mp" > "$_mcg/cgroup.procs" 2>/dev/null || true
     for _try in $(seq 1 30); do
       "$TS_EXEC" ping --socket="$SESS_SOCK" 2>/dev/null && break
       sleep 0.1
@@ -840,7 +878,11 @@ fi
 # Using BASHPID (subshell's own PID, different from $$) to write to cgroup.procs.
 # The subshell is synchronous (no &), so its exit status is directly available.
 (
-  echo "$BASHPID" > "$CGROUP_INVOCATION/cgroup.procs" 2>/dev/null || true
+  # On a real cgroupfs cgroup.procs always exists; `>` would also CREATE it in
+  # a plain directory (the fake base the tests use), which then made cleanup
+  # read a pid out of a plain file and rmdir a non-empty dir.
+  [[ -e "$CGROUP_INVOCATION/cgroup.procs" ]] \
+    && echo "$BASHPID" > "$CGROUP_INVOCATION/cgroup.procs" 2>/dev/null || true
   if [[ -n "$SESS_SOCK" ]]; then
     exec "$TS_EXEC" run --socket="$SESS_SOCK" --leaf="$CGROUP_INVOCATION" -- \
       "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"

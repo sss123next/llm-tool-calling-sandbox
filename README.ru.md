@@ -1,4 +1,4 @@
-# tool-sandbox — двухуровневая песочница для изоляции tool-вызовов LLM
+# tool-sandbox — многоуровневая песочница для изоляции tool-вызовов LLM
 
 [English](README.md) · **Русский** · [中文](README.zh.md)
 
@@ -15,6 +15,13 @@ PID, IPC, UTS и (по желанию) сетевого пространства
 выходе. Опциональное **общее PID-пространство имён на сессию** (`ts-exec`)
 позволяет dev-серверам и watcher'ам переживать несколько tool-вызовов, сохраняя
 при этом изоляцию каждого вызова.
+
+Опциональный третий слой, **`agent-sandbox`**, ставит самого *демона* агента за
+тот же файловый whitelist (настоящий `$HOME` заменяется tmpfs, проект
+монтируется rw, конфиги — ro), а tool-вызовы **наследуют** эту файловую систему
+вместо того, чтобы строить свою. Так встроенные read/write-инструменты и
+shell-вызовы агента наконец видят одни и те же файлы, включая `/tmp`. См.
+*Уровень 0 — сам агент*.
 
 ## Зачем это, если у агента уже есть встроенная песочница?
 
@@ -88,13 +95,14 @@ N агентов — это N схем, которые надо выучить, 
 ```
 LLM wrapper (opencode / qwen / dsh)
   └─ systemd-run --scope -p MemoryMax=2G -p CPUQuota=200%
-       ├─ daemon process (HTTP + LLM API calls only)
-       ├─ ACP workspace bridge (if applicable)
-       └─ spawns tool call → sandbox-shell → tool-sandbox
-                                         │
-                                         ▼
-                                bwrap + leaf cgroup (ts-xxxxx)
-                                under pool/ ← 16 GB, 6 cores, 4096 PIDs
+       └─ agent-sandbox  (mount ns: $HOME=tmpfs, cwd rw, profile ro/rw)
+            ├─ daemon process (HTTP + LLM API calls, built-in file tools)
+            ├─ ACP workspace bridge (if applicable)
+            └─ spawns tool call → sandbox-shell → tool-sandbox --inherit
+                                                 │
+                                                 ▼
+                                        bwrap + leaf cgroup (ts-xxxxx)
+                                        under pool/ ← 16 GB, 6 cores, 4096 PIDs
 ```
 
 **Уровень 1 — лимиты wrapper'а** (systemd scope, на сервис): сам демон
@@ -136,6 +144,71 @@ user@1000.service                    (no limit)
 2. **`cpu.max` — это `"<quota> <period>"` в микросекундах**: `N` ядер =
    `N*100000 100000`. `60000 100000` — это **0.6 ядра**, а не 6.
 
+### Уровень 0 — сам агент (`agent-sandbox`)
+
+Уровни 1 и 2 ограничивают *ресурсы* демона и его *tool-вызовы*. Сам процесс
+демона — а с ним встроенные инструменты `read`/`write`/`edit`/`glob`/`grep`,
+запускаемые им LSP-серверы и все пути, которые они резолвят, — работал с полным
+`$HOME`: `rm -rf ~`, набранный в файловом инструменте, был настоящей командой, а
+`~/.ssh` отделяло от LLM одно `read`. `agent-sandbox` закрывает эту дыру тем же
+инструментом, что и вызовы.
+
+Демон запускается в одном mount namespace:
+
+```
+cwd (проект)                            rw   всегда
+$HOME/git                               rw   из профиля (веб-агенты открывают проекты здесь)
+~/.local/share/opencode                 rw   база сессий, auth, кэши (профиль)
+~/.config/opencode                      ro   правила, MCP-серверы, список моделей (профиль)
+/nix /etc /usr /bin /run/current-system ro
+$HOME (всё остальное)                   —    пустой tmpfs
+/run/user/$UID                          rw   сессии, ssh-agent, сокеты
+пути ro/rw из конфига вызовов           как указано  импортируются (calls_config)
+/sys (.../tool-sandbox внутри него)     ro / делегированное поддерево rw
+/tmp, /var/tmp                          tmpfs
+```
+
+PID-, сетевое и cgroup-пространства имён **не** изолируются: демону нужны его
+LLM API и дочерние LSP-процессы, у него нет pid 1, чтобы пожинать зомби, а
+поддерево cgroup, которое он обязан адресовать, должно оставаться настоящим.
+Защита сессии пользователя от tool-вызова остаётся делом вызова — у него
+по-прежнему своё PID-пространство имён.
+
+**Два слоя делят одну файловую систему.** `agent-sandbox` экспортирует
+`TOOL_SANDBOX_INHERIT=1`; `tool-sandbox` тогда полностью пропускает свой
+whitelist (`--dev-bind / /`) и добавляет только то, что обязан добавить вызов:
+PID-пространство имён со свежим `/proc` и листовую cgroup. Именно поэтому
+встроенные файловые инструменты и shell видят один и тот же проект, один и тот
+же `/tmp` и одни и те же конфиги — два разных mount namespace `/tmp` не разделят
+никогда, отсюда и старый совет «держите мусор в cwd». `--calls=remount` в
+профиле возвращает прежнее поведение (каждый вызов строит свой whitelist).
+
+Зоны записи — это конфигурация, а не политика: профиль демона
+(`~/.config/tool-sandbox/agent-<name>.conf`, см. `profiles/`) перечисляет пути
+`ro` и `rw` ровно тем же синтаксисом, что и конфиг tool-вызовов, и
+перечитывается при каждом старте. `ro` — **не** «безопасно»: read-only путь
+агент прочитает, поэтому не перечисляйте `~/.ssh`, `~/.gnupg` или весь
+`~/.config` — для git push нужен сокет ssh-agent в `/run/user/$UID`, а не
+приватные ключи.
+
+**Пути из конфига вызовов импортируются, а не дублируются.** Namespace демона —
+внешняя граница: вызов его наследует, и вложенный `tool-sandbox` не может
+смонтировать то, чего демон не видит. Поэтому `agent-sandbox` читает и
+конфиг *tool-вызовов* (`~/.config/tool-sandbox/config` или
+`$TOOL_SANDBOX_CONFIG`) и импортирует его пути `ro`/`rw` — иначе
+`rw = ~/.gnupg` или `ro = ~/Downloads` работает в обычном shell и молча
+исчезает под демоном вместе с лежащим там сокетом GPG. Лимиты и все прочие
+ключи остаются на уровне вызова. `calls_config = 0` (или
+`--no-calls-config`) отключает импорт, когда политики должны различаться;
+каталог самого конфига демон всегда монтирует read-only, чтобы вызов мог его
+прочитать.
+
+Что действительно ломается (полезно знать, прежде чем винить песочницу):
+глобальные установки (`npm i -g`, `cargo install`) в tmpfs-`$HOME`, файлы,
+которые агента просят потрогать вне профиля, и любые утилиты, чей конфиг лежит в
+dotfile, который вы не перечислили. Каждый такой случай — одна строка
+`rw`/`ro`; смысл в том, что это строка, написанная вами.
+
 ## Файлы
 
 | Файл | Назначение |
@@ -144,11 +217,13 @@ user@1000.service                    (no limit)
 | `tool-sandbox-init` | Одноразовая настройка: создаёт иерархию, задаёт лимиты пула, снимает лимиты с базы, включает контроллеры (`--cgroup-base` печатает определённый путь) |
 | `tool-sandbox-init.service` | User-юнит systemd для запуска `tool-sandbox-init` при загрузке |
 | `sandbox-shell` | Shell-обёртка, превращающая переменную окружения `SHELL` в вызовы `tool-sandbox` |
+| `agent-sandbox` | Запуск **демона**: whitelist mount-ns (`$HOME`→tmpfs, cwd rw, профиль ro/rw), экспортирует `TOOL_SANDBOX_INHERIT=1`, чтобы вызовы наследовали эту ФС |
+| `profiles/` | Профили `agent-sandbox` для каждого агента (`agent-opencode.conf`, `agent-qwen.conf`, `agent-dsh.conf`, общий `agent.conf`) — скопируйте в `~/.config/tool-sandbox/` |
 | `ts-exec.rs` | Однофайловый Rust-демон без зависимостей: общее PID-пространство имён на сессию. Сборка: `bash build.sh` (nix dev shell, обычный `rustc`, статический) |
 | `build.sh` / `ts-exec-dev.nix` | Сборка ts-exec (`nix develop -f ts-exec-dev.nix --command sh -c 'eval "$BUILD_CMD"'`; статический переносимый бинарник) |
 | `flake.nix` / `ts-exec-pkg.nix` | Установка ts-exec: `nix profile add .#ts-exec`, `nix develop` и overlay для NixOS (`overlays.default`, только `x86_64-linux`) |
-| `tests/` | `cgroup-base-test.sh`, `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh` |
-| `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Запуск агентов с песочницей и сессией (systemd scope, `SHELL=sandbox-shell`) |
+| `tests/` | `cgroup-base-test.sh`, `config-test.sh`, `session-e2e.sh`, `ts-exec-smoke.sh`, `agent-sandbox-test.sh`, `inherit-test.sh` |
+| `start-opencode-web.sh`, `start-qwen.sh`, `start-dsh-web.sh` | Запуск агентов с песочницей и сессией (systemd scope, `agent-sandbox`, `SHELL=sandbox-shell`) |
 | `LICENSE` | GPL-3.0-or-later (полный текст) |
 | `patches/qwen-code/`, `patches/dsh/` | Эталонные копии патчей к агентам (см. *Патчи для агентов*) |
 | `README.md` / `README.ru.md` / `README.zh.md` | Этот файл и его переводы |
@@ -165,7 +240,10 @@ user@1000.service                    (no limit)
 
 ```bash
 # 1. Установить скрипты (на ФС без noexec)
-install -m755 tool-sandbox tool-sandbox-init sandbox-shell start-*.sh ~/bin/
+install -m755 tool-sandbox tool-sandbox-init sandbox-shell agent-sandbox start-*.sh ~/bin/
+
+# 1b. Зоны записи для каждого агента (ro/rw-пути самого демона)
+install -Dm644 profiles/agent-*.conf ~/.config/tool-sandbox/
 
 # 2. Поднять пул (и на каждую загрузку)
 mkdir -p ~/.config/systemd/user
@@ -332,6 +410,7 @@ TOOL_SANDBOX_CONFIG= bash tool-sandbox -- true      # пустое значен�
 | `SANDBOX_SHELL_NO_POOL` | не задана | `1` = обойти общий пул |
 | `SANDBOX_SHELL_TS` | поиск в `$PATH`, `~/bin` | Путь к скрипту `tool-sandbox` |
 | `TOOL_SANDBOX_SESSION` | пусто | Имя сессии: каждый вызов выполняется в этом общем PID-пространстве |
+| `TOOL_SANDBOX_INHERIT` | пусто | `1` = вызывающий уже владеет файловой системой (`agent-sandbox`): ничего не монтировать, добавить только PID-ns и листовую cgroup |
 | `TOOL_SANDBOX_CONFIG` | (см. выше) | Путь к файлу конфигурации; пустое значение отключает его |
 | `TOOL_SANDBOX_NO_ANCESTOR_REPAIR` | не задана | `1` = выключить самопочинку лимитов на предках |
 | `TS_EXEC` | см. порядок поиска | Путь к бинарнику `ts-exec` |
@@ -346,7 +425,17 @@ TOOL_SANDBOX_CONFIG= bash tool-sandbox -- true      # пустое значен�
 выйти; `--cgroup-base=PATH` задаёт его), `--tmpfs=PATH` (дополнительный монтаж
 tmpfs), `--shared-tmp` / `--private-tmp` (общие `/tmp`+`/var/tmp` между
 вызовами сессии — что там и есть по умолчанию — либо свежий tmpfs на каждый
-вызов). `tool-sandbox --help` печатает полный список.
+вызов), `--inherit` (вызывающий уже в песочнице; см. *Уровень 0*).
+`tool-sandbox --help` печатает полный список.
+
+`agent-sandbox [options] -- command …`:
+`--config=PATH` (профиль; по умолчанию `$XDG_CONFIG_HOME/tool-sandbox/agent.conf`,
+env `TOOL_SANDBOX_AGENT_CONFIG`), `--rw=PATH`, `--ro=PATH`, `--cwd=DIR`,
+`--calls=inherit|remount`, `--calls-config` / `--no-calls-config` (импорт
+путей `ro`/`rw` из конфига вызовов), `--home-tmpfs` / `--no-home-tmpfs`,
+`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`.
+Профиль использует тот же синтаксис `key = value`: `ro`, `rw`, `calls`,
+`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`.
 
 ### Лимиты пула
 
@@ -486,11 +575,11 @@ tool-sandbox --session=dev --private-tmp -- bash -c 'cat /tmp/x'      # нет �
   между двумя агентами — почти никогда, поэтому `start-*.sh` генерируют на
   экземпляр уникальное имя, а не константу.
 - `/tmp` песочницы — это **не** `/tmp` хоста, и никакое имя сессии этого не
-  меняет: файловые инструменты самого агента (read/write/edit) работают вне
-  песочницы и пишут в хостовый `/tmp`, другую файловую систему. Границу
-  пересекает bind, а не имя: рабочий каталог (он всегда примонтирован rw) или
-  явный `rw = $HOME/.cache/sandbox-scratch` в конфигурации — и пусть агент
-  пишет мусор туда, а не в `/tmp`.
+  меняет. Без `agent-sandbox` файловые инструменты самого агента (read/write/edit)
+  работают вне песочницы и пишут в хостовый `/tmp`, другую файловую систему;
+  границу пересекает bind, а не имя. Под `agent-sandbox` (по умолчанию
+  `--calls=inherit`) вызов наследует файловую систему демона, `/tmp` у них один
+  и та же, и проблема исчезает.
 
 **Архитектура.** На каждую сессию существует `ts-exec master` (статический
 Rust, без зависимостей, рядом с `tool-sandbox`), который и владеет
@@ -578,7 +667,11 @@ bwrap, а также сессии `ts-exec`) подключается без в�
 | `pgrep -f` находит «процессы», которых нет | Он матчится на shell wrapper'а, в cmdline которого есть шаблон; внутри bwrap `/proc/PID/cgroup` читается как `/` | Читайте `cgroup.procs` листа со стороны хоста |
 | `cannot create cgroup …/tool-sandbox/pool`, или пул есть, но ничего не ограничено | Делегированное поддерево привязано к **uid** (`user-<uid>.slice/user@<uid>.service`); предположение о фиксированном пути поместило пул одного пользователя туда, где пул другого никогда не бывает, — а неверный путь не ошибка, а просто отсутствующий пул | Определяется по работающему uid (`tool-sandbox --cgroup-base` его показывает; внутри user namespace внешний uid берётся из `uid_map`, поскольку `id -u` там читает 0). Для нестандартного slice задайте `CGROUP_BASE` или `cgroup_base` в конфиге |
 | `/run/user/$UID` заполняется, или `/tmp` сессии забит чужим мусором | Общий `/tmp` сессии живёт именно там и по замыслу переживает вызовы; `mem`/`memory.max` tmpfs не ограничивают. | Смотрите через `du -sh $XDG_RUNTIME_DIR/tool-sandbox/sessions/*.tmp`, мёртвые сессии снимайте через `--kill-session` (стартующая сессия метёт каталоги, у которых мастер исчез) |
-| Собственный write/edit-инструмент агента оставил файл в `/tmp`, а tool-вызов его не видит (и наоборот) | Файловые инструменты агента работают **вне** песочницы и трогают хостовый `/tmp`; вызов выполняется внутри bwrap со своим `/tmp` (общий tmpfs сессии либо приватный). Никакое имя сессии через границу mount namespace не переносит | Держите мусор там, где до него достают обе стороны: рабочий каталог (он всегда rw) или `rw = /abs/dir` в конфигурации. Чтобы делить `/tmp` **между вызовами**, используйте `--session=NAME` / `TOOL_SANDBOX_SESSION=NAME` (см. *Сессии с общим PID-пространством*) |
+| Собственный write/edit-инструмент агента оставил файл в `/tmp`, а tool-вызов его не видит (и наоборот) | Два mount namespace никогда не делят `/tmp`: `/tmp` вызова — tmpfs сессии или приватный. **Возможно только** без `agent-sandbox` или с `--calls=remount` | Запускайте демон под `agent-sandbox` (по умолчанию `--calls=inherit` делает `/tmp` собственным `/tmp` демона, имя не нужно). Иначе держите мусор там, где до него достают обе стороны: cwd (всегда rw) или `rw = /abs/dir` в конфигурации |
+| Демон видит разрешённый путь, а tool-вызов — нет (`~/.ssh`, второй чекаут) | Путь есть только в профиле агента, но не в конфиге вызова — в режиме `remount` вызов строит свой whitelist из конфига `tool-sandbox` | С `agent-sandbox` (inherit) так не бывает: оба видят одну ФС. В режиме remount добавьте путь в `~/.config/tool-sandbox/config` |
+| Все вызовы падают с `cannot create cgroup …`, как только демон в песочнице | Делегированное поддерево cgroup не примонтировано rw в mount ns демона (или `tool-sandbox-init` не запускался) | `agent-sandbox` монтирует его сам, если оно существует, и предупреждает иначе; один раз запустите `tool-sandbox-init` на хосте и проверьте `agent-sandbox --cgroup-base` |
+| Агент «забыл» базу сессий/auth после перезапуска | `$HOME` — tmpfs, а каталог состояния агента не в профиле | Добавьте `rw = ~/.local/share/<агент>` (или аналог) в профиль — см. `profiles/` |
+| `npm i -g`, `cargo install`, `pip install --user` проходят, но исчезают | Они пишут в tmpfs-`$HOME`, который заменяет настоящий | Ставьте в проект (`.venv`, `node_modules`, `target/`) или добавьте точный префикс в профиль |
 | В wrapper'е с **`--session` каждый** tool-вызов умирает с `bwrap: --setenv takes two arguments`, хотя read/write инструменты продолжают работать | bwrap не получил свой argv целиком: payload `RUN` до версии v2 разделял argv как `\0\0`, поэтому он **молча обрезался на первом пустом элементе** — а голый `--env=K=` это ровно `--setenv K ""`. `sandbox-shell` отправлял `--env=OPENCODE_TERMINAL=`, когда эта переменная не была задана, так что любой лаунчер кроме opencode (который её экспортирует) убивал собственную сессию первым же вызовом | Payload `RUN` v2 несёт счётчики элементов (см. `ts-exec.rs`); клиент пробует мастера через `PING` и либо использует старое кодирование, либо отказывается громко, а `sandbox-shell` больше не пересылает пустые значения. Сессии, заведённые старым бинарником, нужно пересоздать: `tool-sandbox --kill-session=NAME` |
 
 Диагностика троттлинга — пройдите по цепочке предков и прочитайте счётчики:
