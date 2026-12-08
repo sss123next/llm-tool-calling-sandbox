@@ -854,9 +854,19 @@ if [[ -n "$SESSION" ]]; then
     "$TS_EXEC" master --socket="$SESS_SOCK" >>"$SESS_DIR/$SESSION.log" 2>&1 &
     _mp=$!
     disown 2>/dev/null || true
-    # detach from this wrapper's systemd scope: live in the tool-sandbox pool
+    # detach from this wrapper's systemd scope: live in the tool-sandbox pool.
+    # Inherit pool limits explicitly so the master is bounded by the same
+    # cross-agent budget as tool calls (cgroup v2 would apply them anyway
+    # via min() up the chain, but an explicit copy protects against stray
+    # limits on non-parent ancestors, exactly like per-call leaves do).
     _mcg="$CGROUP_POOL/master-$SESSION"
     mkdir -p "$_mcg" 2>/dev/null || true
+    _POOL_MEM="$(cat "$CGROUP_POOL/memory.max" 2>/dev/null || echo max)"
+    _cg_set "$_mcg/memory.max" "$_POOL_MEM"
+    _POOL_PIDS="$(cat "$CGROUP_POOL/pids.max" 2>/dev/null || echo max)"
+    _cg_set "$_mcg/pids.max" "$_POOL_PIDS"
+    _POOL_CPU="$(cat "$CGROUP_POOL/cpu.max" 2>/dev/null || echo max)"
+    _cg_set "$_mcg/cpu.max" "$_POOL_CPU"
     [[ -e "$_mcg/cgroup.procs" ]] \
       && echo "$_mp" > "$_mcg/cgroup.procs" 2>/dev/null || true
     for _try in $(seq 1 30); do
