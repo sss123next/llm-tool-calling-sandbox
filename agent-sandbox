@@ -107,6 +107,7 @@ fi
 # --- Defaults / option state ---
 declare -a RW_MOUNTS=()
 declare -a RO_MOUNTS=()
+declare -a SYMLINKS=()
 CWD=""
 CALLS=""
 HOME_TMPFS=""
@@ -199,6 +200,7 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
                      *) echo "agent-sandbox: config: no_default_ro wants 0/1, got '$_val'" >&2 ;;
                    esac ;;
       cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
+      symlink)     SYMLINKS+=("$_val") ;;
       *)           echo "agent-sandbox: config: unknown key '$_key'" >&2 ;;
     esac
   done < <(_conf_lines "$CONFIG_FILE")
@@ -220,6 +222,7 @@ while [[ $# -gt 0 ]]; do
     --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
     --cgroup-base=*) CGROUP_BASE="${1#*=}"; shift ;;
     --cgroup-base)   PRINT_CGROUP_BASE="1"; shift ;;
+    --symlink=*)     SYMLINKS+=("${1#*=}"); shift ;;
     --)              shift; break ;;
     -h|--help)
       sed -n '/^# Usage:/,/^set -euo pipefail/{/^set -euo pipefail/d; s/^# \{0,1\}//; p}' \
@@ -406,6 +409,23 @@ elif [[ -n "$CGROUP_BASE" ]]; then
   echo "agent-sandbox: WARN cgroup subtree not found: $CGROUP_BASE" >&2
   echo "agent-sandbox:   run tool-sandbox-init once; tool calls will fail otherwise" >&2
 fi
+
+# Symlinks ДО остальных bind mounts, но ПОСЛЕ bind mount'ов для symlink
+# targets — иначе target не существует внутри sandbox'а и bwrap откажется
+# создавать symlink.  Из whitelist binds ниже CWD может лежать под
+# symlink'ом, и bwrap тогда follow'ит symlink destination — это ок.
+for _sl in "${SYMLINKS[@]}"; do
+  read -r _target _link <<< "$_sl" || true
+  if [[ -z "$_target" || -z "$_link" ]]; then
+    echo "agent-sandbox: config symlink expects 'target link_name', got '$_sl'" >&2
+    continue
+  fi
+  # Bind-монтируем target symlink'а, если он существует на хосте.
+  if [[ -d "$_target" ]]; then
+    BWRAP_ARGS+=(--bind "$_target" "$_target")
+  fi
+  BWRAP_ARGS+=(--symlink "$_target" "$_link")
+done
 
 while IFS=$'\t' read -r _d _k _p; do
   [[ -n "$_p" ]] || continue
