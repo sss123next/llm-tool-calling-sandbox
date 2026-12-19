@@ -47,6 +47,11 @@
 #   --kill-session=NAME  Stop the session master (kills the whole session ns)
 #   --rw=PATH       Mount a path read-write (can be repeated)
 #   --ro=PATH       Mount a path read-only (can be repeated)
+#   --symlink="TARGET LINK"  Recreate a host symlink inside the sandbox: a
+#                   link at LINK pointing to TARGET; TARGET is bound read-only
+#                   so the link resolves (repeatable; config `symlink = TARGET
+#                   LINK`).  Ignored in --inherit mode: there the daemon's
+#                   filesystem already carries the links it should.
 #   --config=PATH   Config file (default: ~/.config/tool-sandbox/config)
 #   --env=K=V       Set environment variable (can be repeated)
 #   --tmpfs=PATH    Mount tmpfs at PATH (extra to /tmp, /var/tmp)
@@ -166,6 +171,7 @@ fi
 # --- Parse options ---
 declare -a RW_MOUNTS=()
 declare -a RO_MOUNTS=()
+declare -a SYMLINKS=()
 declare -a ENV_VARS=()
 declare -a TMPFS_MOUNTS=()
 MEM=""
@@ -206,7 +212,10 @@ SHARED_TMP=""
 # the file must be owned by you — it is trusted input).
 # Keys: mem, mem_high, cpu, pids — per-call limits (same syntax as flags;
 #       CLI flags win); ro, rw — extra bind paths, repeatable, missing ones
-#       are skipped (whitelist semantics: bind whatever exists).
+#       are skipped (whitelist semantics: bind whatever exists); symlink —
+#       "TARGET LINK", repeatable: recreate the symlink at LINK inside the
+#       sandbox (bind mounts resolve to real paths and the host link does not
+#       exist in here); see --symlink in the usage header.
 # Unknown keys are reported on stderr.
 _cfg_pre=""
 for _a in "$@"; do
@@ -255,6 +264,7 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
                 else
                   echo "tool-sandbox: config rw path missing, skipped: $_val" >&2
                 fi ;;
+      symlink)  SYMLINKS+=("$_val") ;;
       *)        echo "tool-sandbox: config: unknown key '$_key'" >&2 ;;
     esac
   done < "$CONFIG_FILE"
@@ -283,6 +293,7 @@ while [[ $# -gt 0 ]]; do
     --kill-session=*) KILL_SESSION="${1#*=}"; shift ;;
     --rw=*)         RW_MOUNTS+=("${1#*=}"); shift ;;
     --ro=*)         RO_MOUNTS+=("${1#*=}"); shift ;;
+    --symlink=*)    SYMLINKS+=("${1#*=}"); shift ;;
     --env=*)        ENV_VARS+=("${1#*=}"); shift ;;
     --tmpfs=*)      TMPFS_MOUNTS+=("${1#*=}"); shift ;;
     --shared-tmp)   SHARED_TMP="1"; shift ;;
@@ -302,7 +313,10 @@ while [[ $# -gt 0 ]]; do
       echo "  --shared-tmp/--private-tmp  share /tmp and /var/tmp across the calls of a"
       echo "                          session (default), or give every call a fresh tmpfs"
       echo "  --config=PATH           config file with limits (mem/cpu/pids) and extra"
-      echo "                          ro/rw bind paths (default ~/.config/tool-sandbox/config)"
+      echo "                          ro/rw bind paths and symlink directives"
+      echo "                          (default ~/.config/tool-sandbox/config)"
+      echo "  --symlink=\"TARGET LINK\"  create a symlink at LINK pointing to TARGET inside"
+      echo "                          the sandbox, binding TARGET read-only (repeatable)"
       echo "  --cgroup-base           print the cgroup subtree for this uid and exit"
       echo "                          (override: CGROUP_BASE, config cgroup_base)"
       echo "  --inherit               caller is already sandboxed (agent-sandbox); inherit"
@@ -762,14 +776,102 @@ fi
 # like a fresh terminal mount, not an accident of flag order.
 CWD="${CWD:-$PWD}"
 declare -a _BIND_ORDER=()
+# Every bind emitted AFTER the symlink directives can bury a link or route
+# through it — placement/skip decisions are made against this registry of
+# late binds ("kind path", in emit order), not a hand-copied path list.
+declare -a _LATE_BINDS=()
 _bind_add() {  # depth, kind(0=rw,1=ro), path
   local d
   d="$(printf '%s' "$3" | awk -F/ '{print NF}')"
   _BIND_ORDER+=("$(printf '%03d\t%s\t%s' "$d" "$2" "$3")")
+  _LATE_BINDS+=("$2 $3")
 }
 if [[ -d "$CWD" ]]; then _bind_add "" 0 "$CWD"; fi
 for p in "${RW_MOUNTS[@]}"; do _bind_add "" 0 "$p"; done
 for p in "${RO_MOUNTS[@]}"; do _bind_add "" 1 "$p"; done
+# --- symlink directives ("symlink = TARGET LINK" / --symlink="TARGET LINK") ---
+# Host symlinks are invisible in a whitelisted sandbox: bind mounts land at
+# real paths and the link itself was never created inside — tools that key
+# workspaces by canonical path then see a different tree.  bwrap recreates the
+# link with --symlink (link TARGET first, link LOCATION second).
+# Placement per link, from observed bwrap 0.13 behaviour:
+#   - a bind at or below the link must mkdir its mount point THROUGH the link,
+#     so such links are emitted BEFORE the sorted binds (a real directory
+#     mkdir'd at the link's place would make --symlink fail "destination
+#     exists");
+#   - a link at or inside a late bind's path is skipped with a warning: the
+#     bind either buries the link silently or exposes the real tree there —
+#     and creating through an rw bind would write to the host itself;
+#   - everything else goes AFTER the binds (nothing can bury it then; parent
+#     dirs are created by bwrap on the sandbox root).
+# Other guards:
+#   - missing target (the usual offline mount): a dangling link makes bwrap
+#     abort with "Can't mkdir parents" for any bind routed through it — skip
+#     the whole directive with a warning, as a missing `rw` path already does;
+#   - LINK inside the read-only system binds: there the link cannot be
+#     created at all (EROFS; those binds are emitted early) — skip;
+#   - --inherit: the daemon's filesystem is all there is and ro/rw lines are
+#     already ignored there; creating a link through --dev-bind / / would
+#     write to the real host root.
+# TARGET is bound READ-ONLY (the link only needs to resolve); an explicit `rw`
+# at or below it stays writable — binds are emitted parent-first, the deeper
+# rw lands on top.
+if [[ -n "$INHERIT" ]]; then SYMLINKS=(); fi
+_sl_reason=""
+_sl_placement() { # dest -> 0 = before the binds, 1 = after, 2 = skip
+  local dest="${1%/}" e p before=0
+  for e in "${_LATE_BINDS[@]}"; do
+    p="${e#* }"; p="${p%/}"
+    [[ -n "$p" ]] || continue
+    if [[ "$dest" == "$p" || "$dest" == "$p"/* ]]; then
+      _sl_reason="at or inside a bound path"; return 2
+    fi
+    [[ "$p" == "$dest"/* ]] && before=1
+  done
+  (( before )) && return 0
+  return 1
+}
+_sl_bound_at_or_above() { # path: an emitted bind already exposes it or a parent
+  local p="${1%/}" e m
+  for e in "${_LATE_BINDS[@]}"; do
+    m="${e#* }"; m="${m%/}"
+    [[ -n "$m" ]] || continue
+    [[ "$p" == "$m" || "$p" == "$m"/* ]] && return 0
+  done
+  return 1
+}
+declare -a _SL_BEFORE=() _SL_AFTER=()
+for _sl in "${SYMLINKS[@]}"; do
+  read -r _src _dest _extra <<<"$_sl" || true
+  if [[ -z "$_src" || -z "$_dest" || -n "${_extra:-}" ]]; then
+    echo "tool-sandbox: config symlink expects 'target link', got '$_sl'" >&2
+    continue
+  fi
+  if [[ "$_src" != /* || "$_dest" != /* ]]; then
+    echo "tool-sandbox: config symlink: both paths must be absolute, got '$_sl'" >&2
+    continue
+  fi
+  if [[ ! -e "$_src" ]]; then
+    echo "tool-sandbox: config symlink target missing, skipped: $_src" >&2
+    continue
+  fi
+  if [[ -z "$NO_DEFAULT_RO" ]]; then
+    case "$_dest" in
+      /nix|/nix/*|/run/current-system|/run/current-system/*|/run/wrappers|/run/wrappers/*|/bin|/bin/*|/usr|/usr/*|/etc|/etc/*)
+        echo "tool-sandbox: config symlink link path '$_dest' is inside a read-only system path, skipped" >&2
+        continue ;;
+    esac
+  fi
+  _rc=0; _sl_placement "$_dest" || _rc=$?
+  case "$_rc" in
+    0) _SL_BEFORE+=(--symlink "$_src" "$_dest") ;;
+    1) _SL_AFTER+=(--symlink "$_src" "$_dest") ;;
+    *) echo "tool-sandbox: config symlink link path '$_dest' is $_sl_reason, skipped" >&2 ;;
+  esac
+  # Bind the target so the link resolves — unless a broader bind already does.
+  _sl_bound_at_or_above "$_src" || _bind_add "" 1 "$_src"
+done
+BWRAP_ARGS+=("${_SL_BEFORE[@]}")
 while IFS=$'\t' read -r _d _k _p; do
   [[ -n "$_p" ]] || continue
   if [[ "$_k" == "0" ]]; then
@@ -778,6 +880,7 @@ while IFS=$'\t' read -r _d _k _p; do
     BWRAP_ARGS+=(--ro-bind "$_p" "$_p")
   fi
 done < <(printf '%s\n' "${_BIND_ORDER[@]}" | LC_ALL=C sort -t$'\t' -k1,1 -k2,2)
+BWRAP_ARGS+=("${_SL_AFTER[@]}")
 MOUNT_ARGS+=(--chdir "$CWD")
 
 # --- Inherit mode: the caller is already inside a sandboxed agent ---

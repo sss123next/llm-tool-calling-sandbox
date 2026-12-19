@@ -43,6 +43,9 @@
 #                       ${XDG_CONFIG_HOME:-$HOME/.config}/tool-sandbox)
 #   --rw=PATH           Extra read-write bind (repeatable)
 #   --ro=PATH           Extra read-only bind (repeatable)
+#   --symlink="TARGET LINK"
+#                       Create a symlink at LINK inside pointing to TARGET
+#                       (repeatable); TARGET is bound rw so the link resolves
 #   --cwd=DIR           Working directory / project root (default: current)
 #   --calls=inherit     Tool calls inherit this filesystem (default)
 #   --calls=remount     Tool calls re-mount their own whitelist (tool-sandbox
@@ -65,6 +68,8 @@
 #   dev = minimal|full
 #   cgroup_base = PATH
 #   no_default_ro = 0|1
+#   symlink = TARGET LINK   create a symlink at LINK inside pointing to TARGET
+#                       (repeatable); TARGET is bound rw so the link resolves
 #
 # Path values get `~` and $VAR expansion through the shell (trusted input:
 # keep the file owned by you).  Missing `ro` paths are skipped silently,
@@ -359,6 +364,9 @@ fi
 # Whitelist binds, parent-first so that an ro entry inside an rw tree (or the
 # other way around) ends up exactly as written.  /sys is here because the JVM
 # reads cgroup/cpu topology; the delegated subtree is re-mounted rw on top.
+# Every bind emitted here (and below) lands after the symlink directives'
+# placement decisions — they are made against _LATE_BINDS, not a hand list.
+declare -a _LATE_BINDS=()
 # True when PATH is the cwd or any `rw` mount, or lies inside one.  A read-only
 # bind there must be dropped: binds are applied parent-first, so an `ro` at or
 # below an `rw` path lands last and silently takes write access away — exactly
@@ -376,6 +384,7 @@ _bind_add() { # kind(0=rw,1=ro), path
   if [[ "$1" == "1" ]] && _covered_by_rw "$2"; then return 0; fi
   _BIND_ORDER+=("$(printf '%03d\t%s\t%s' \
     "$(printf '%s' "$2" | awk -F/ '{print NF}')" "$1" "$2")")
+  _LATE_BINDS+=("$1 $2")
 }
 _bind_add 0 "$CWD"
 for p in "${RW_MOUNTS[@]}"; do _bind_add 0 "$p"; done
@@ -410,22 +419,80 @@ elif [[ -n "$CGROUP_BASE" ]]; then
   echo "agent-sandbox:   run tool-sandbox-init once; tool calls will fail otherwise" >&2
 fi
 
-# Symlinks ДО остальных bind mounts, но ПОСЛЕ bind mount'ов для symlink
-# targets — иначе target не существует внутри sandbox'а и bwrap откажется
-# создавать symlink.  Из whitelist binds ниже CWD может лежать под
-# symlink'ом, и bwrap тогда follow'ит symlink destination — это ок.
+# symlink = TARGET LINK: воссоздаёт хостовый симлинк внутри — bind'ы резолвятся
+# в реальный путь, а самого link'а в песочнице нет (инструменты, канонизирующие
+# workspace, видят другое дерево).  bwrap принимает link TARGET первым, link
+# LOCATION вторым.  Позиция каждой ссылки решается против _LATE_BINDS
+# (bwrap 0.13, поведение проверено):
+#   - bind на пути link'а или глубже должен mkdir'ить mount point СКВОЗЬ него —
+#     такая ссылка выходит ДО sorted binds (реальный каталог, mkdir'нутый на
+#     месте link'а, убил бы --symlink ошибкой "destination exists");
+#   - link на пути bind'а или внутри него — пропускается с предупреждением:
+#     bind его либо молча похоронит, либо покажет там настоящее дерево
+#     (а создание link'а сквозь rw bind писало бы на хост);
+#   - остальные — ПОСЛЕ всех bind'ов: засыпать их уже нечем, каталоги-родители
+#     bwrap создаёт сам.
+# Прочие guards: отсутствующий target (offline mount) — висячий link роняет
+# bwrap с "Can't mkdir parents" на bind'е через него; link внутри ro system-
+# путей не создать вообще (EROFS, те bind'ы идут рано) — в обоих случаях пропуск
+# с предупреждением.
+_sl_reason=""
+_sl_placement() { # dest -> 0 = до bind'ов, 1 = после, 2 = пропуск
+  local dest="${1%/}" e p before=0
+  for e in "${_LATE_BINDS[@]}"; do
+    p="${e#* }"; p="${p%/}"
+    [[ -n "$p" ]] || continue
+    if [[ "$dest" == "$p" || "$dest" == "$p"/* ]]; then
+      _sl_reason="at or inside a bound path"; return 2
+    fi
+    [[ "$p" == "$dest"/* ]] && before=1
+  done
+  (( before )) && return 0
+  return 1
+}
+_sl_bound_at_or_above() { # path: его уже экспонирует bind того же пути или родителя
+  local p="${1%/}" e m
+  for e in "${_LATE_BINDS[@]}"; do
+    m="${e#* }"; m="${m%/}"
+    [[ -n "$m" ]] || continue
+    [[ "$p" == "$m" || "$p" == "$m"/* ]] && return 0
+  done
+  return 1
+}
+declare -a _SL_BEFORE=() _SL_AFTER=()
 for _sl in "${SYMLINKS[@]}"; do
-  read -r _target _link <<< "$_sl" || true
-  if [[ -z "$_target" || -z "$_link" ]]; then
-    echo "agent-sandbox: config symlink expects 'target link_name', got '$_sl'" >&2
+  read -r _target _link _extra <<<"$_sl" || true
+  if [[ -z "$_target" || -z "$_link" || -n "${_extra:-}" ]]; then
+    echo "agent-sandbox: config symlink expects 'target link', got '$_sl'" >&2
     continue
   fi
-  # Bind-монтируем target symlink'а, если он существует на хосте.
-  if [[ -d "$_target" ]]; then
-    BWRAP_ARGS+=(--bind "$_target" "$_target")
+  if [[ "$_target" != /* || "$_link" != /* ]]; then
+    echo "agent-sandbox: config symlink: both paths must be absolute, got '$_sl'" >&2
+    continue
   fi
-  BWRAP_ARGS+=(--symlink "$_target" "$_link")
+  if [[ ! -e "$_target" ]]; then
+    echo "agent-sandbox: config symlink target missing, skipped: $_target" >&2
+    continue
+  fi
+  if [[ -z "$NO_DEFAULT_RO" ]]; then
+    case "$_link" in
+      /nix|/nix/*|/run/current-system|/run/current-system/*|/run/wrappers|/run/wrappers/*|/bin|/bin/*|/usr|/usr/*|/etc|/etc/*)
+        echo "agent-sandbox: config symlink link path '$_link' is inside a read-only system path, skipped" >&2
+        continue ;;
+    esac
+  fi
+  _rc=0; _sl_placement "$_link" || _rc=$?
+  case "$_rc" in
+    0) _SL_BEFORE+=(--symlink "$_target" "$_link") ;;
+    1) _SL_AFTER+=(--symlink "$_target" "$_link") ;;
+    *) echo "agent-sandbox: config symlink link path '$_link' is $_sl_reason, skipped" >&2 ;;
+  esac
+  # Bind the target so the link resolves (rw: the daemon's work surface;
+  # an explicit `ro = TARGET` still wins — it is emitted later and covers
+  # this bind).  Skipped when a broader bind already exposes TARGET.
+  _sl_bound_at_or_above "$_target" || _bind_add 0 "$_target"
 done
+BWRAP_ARGS+=("${_SL_BEFORE[@]}")
 
 while IFS=$'\t' read -r _d _k _p; do
   [[ -n "$_p" ]] || continue
@@ -435,6 +502,7 @@ while IFS=$'\t' read -r _d _k _p; do
     BWRAP_ARGS+=(--ro-bind "$_p" "$_p")
   fi
 done < <(printf '%s\n' "${_BIND_ORDER[@]}" | LC_ALL=C sort -t$'\t' -k1,1 -k2,2)
+BWRAP_ARGS+=("${_SL_AFTER[@]}")
 
 BWRAP_ARGS+=(--chdir "$CWD")
 

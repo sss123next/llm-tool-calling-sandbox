@@ -348,6 +348,7 @@ systemd-run --scope --user \
 | `shared_tmp` | нет | `1` (по умолчанию при сессии) — общие `/tmp` и `/var/tmp` между вызовами одной сессии; `0` — свежий tmpfs на каждый вызов |
 | `ro` | да | Дополнительное read-only bind внутри песочницы |
 | `rw` | да | Дополнительное read-write bind внутри песочницы |
+| `symlink` | да | Воссоздать внутри хостовый симлинк: `"TARGET LINK"` — link по пути LINK на цель TARGET; TARGET биндится read-only, чтобы link резолвился |
 
 **Семантика bind (белый список).**
 
@@ -360,6 +361,14 @@ systemd-run --scope --user \
   read-write дерева — или внутри (rw) рабочего каталога — действительно
   остаётся read-only.
 - `ro`/`rw` не заменяют bind рабочего каталога агента, а добавляются к нему.
+- Bind'ы резолвятся в *реальные* пути: хостового симлинка внутри песочницы нет,
+  и инструменты, канонизирующие пути (регистрация workspace, сборки), видят
+  другое дерево.  `symlink = /mnt/media/video $HOME/video` воссоздаёт link
+  внутри, биндя `/mnt/media/video` read-only (для записи добавьте явный `rw`).
+  Директива пропускается с предупреждением, если target отсутствует (offline
+  mount — висячий link обрушил бы bwrap) или путь link'а пересекается с
+  биндящимся / read-only системным путём.  В режиме `--inherit` игнорируется:
+  там симлинками владеет конфиг демона.
 
 **Пример** (`~/.config/tool-sandbox/config`):
 
@@ -371,6 +380,7 @@ pids = 512
 ro = $HOME/.config/myapp/knowledge   # каталог знаний виден, но неприкосновенен
 ro = /usr/share/zoneinfo
 rw = $HOME/projects                  # единственное записываемое место вне cwd
+symlink = /mnt/media/video $HOME/video   # тот же link, что на хосте, — внутри
 ```
 
 **Профили на агента.** Направьте каждый лаунчер на свой файл вместо
@@ -433,9 +443,10 @@ tmpfs), `--shared-tmp` / `--private-tmp` (общие `/tmp`+`/var/tmp` межд�
 env `TOOL_SANDBOX_AGENT_CONFIG`), `--rw=PATH`, `--ro=PATH`, `--cwd=DIR`,
 `--calls=inherit|remount`, `--calls-config` / `--no-calls-config` (импорт
 путей `ro`/`rw` из конфига вызовов), `--home-tmpfs` / `--no-home-tmpfs`,
-`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`.
+`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`,
+`--symlink="TARGET LINK"`.
 Профиль использует тот же синтаксис `key = value`: `ro`, `rw`, `calls`,
-`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`.
+`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`, `symlink`.
 
 ### Лимиты пула
 

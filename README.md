@@ -345,6 +345,7 @@ you and not group/world-writable.
 | `shared_tmp` | no | `1` (default with a session) shares `/tmp` and `/var/tmp` between the calls of one session; `0` = fresh tmpfs per call |
 | `ro` | yes | Extra read-only bind inside the sandbox |
 | `rw` | yes | Extra read-write bind inside the sandbox |
+| `symlink` | yes | Recreate a host symlink inside: `"TARGET LINK"` — the link at LINK pointing to TARGET; TARGET is bound read-only so the link resolves |
 
 **Bind semantics (whitelist).**
 
@@ -356,6 +357,15 @@ you and not group/world-writable.
   directory — really stays read-only.
 - `ro`/`rw` do not replace the agent's own working directory bind, they add
   to it.
+- Bind mounts resolve to *real* paths: a host symlink does not exist inside
+  the sandbox, and tools that canonicalise paths (workspace registration,
+  build systems) then see a different tree.  `symlink = /mnt/media/video
+  $HOME/video` recreates that link inside, binding `/mnt/media/video`
+  read-only (add an explicit `rw` for what must stay writable).  A directive
+  is skipped with a warning when its target is missing (an offline mount — a
+  dangling link would abort bwrap) or its link path collides with a bound or
+  read-only system path.  Ignored in `--inherit` mode, where the daemon's own
+  config owns the links.
 
 **Example** (`~/.config/tool-sandbox/config`):
 
@@ -367,6 +377,7 @@ pids = 512
 ro = $HOME/.config/myapp/knowledge   # knowledge dir visible, untouchable
 ro = /usr/share/zoneinfo
 rw = $HOME/projects                  # the only writable place outside cwd
+symlink = /mnt/media/video $HOME/video   # the host link, recreated inside
 ```
 
 **Per-agent profiles.** Point each launcher at its own file instead of the
@@ -421,7 +432,8 @@ the resolved cgroup subtree and exit; `--cgroup-base=PATH` sets it),
 `--tmpfs=PATH` (extra tmpfs mount), `--shared-tmp` / `--private-tmp` (share
 `/tmp`+`/var/tmp` across a session's calls, which is the default there, or
 give each call a fresh tmpfs), `--inherit` (caller already sandboxed; see
-*Tier 0*).
+*Tier 0*), `--symlink="TARGET LINK"` (create a symlink at LINK pointing to
+TARGET, binding TARGET read-only; repeatable).
 `tool-sandbox --help` prints the full list.
 
 `agent-sandbox [options] -- command …`:
@@ -429,9 +441,10 @@ give each call a fresh tmpfs), `--inherit` (caller already sandboxed; see
 env `TOOL_SANDBOX_AGENT_CONFIG`), `--rw=PATH`, `--ro=PATH`, `--cwd=DIR`,
 `--calls=inherit|remount`, `--calls-config` / `--no-calls-config` (import or
 not the tool-call config's `ro`/`rw` paths), `--home-tmpfs` / `--no-home-tmpfs`,
-`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`.
+`--dev=minimal|full`, `--no-default-ro`, `--cgroup-base[=PATH]`,
+`--symlink="TARGET LINK"`.
 Its profile uses the same `key = value` syntax: `ro`, `rw`, `calls`,
-`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`.
+`calls_config`, `home_tmpfs`, `dev`, `cgroup_base`, `no_default_ro`, `symlink`.
 
 ### Pool limits
 
