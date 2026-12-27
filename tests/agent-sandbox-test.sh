@@ -144,6 +144,58 @@ err=$(cd "$W/proj" && TOOL_SANDBOX_CONFIG="$W/badcalls.conf" bash "$PROJ/agent-s
   --config="$W/empty.conf" --cwd="$W/proj" -- true 2>&1 >/dev/null)
 chk "отсутствующий rw из конфига вызовов предупреждает" "call config rw path missing" "$err"
 
+echo "--- 9. symlink ДО бандов: bind через симлинк ---"
+# Сценарий: symlink = TARGET LINK, и какой-то rw-банд (или cwd)
+# проходит через LINK/subdir.  Цель симлинка должна быть примонтирована
+# ДО этого банда, иначе bwrap не сможет создать mount point сквозь
+# симлинк (см. commit b863dd2^~1 → b863dd2).
+mkdir -p "$W/sl-target/sub"
+echo "sl-data" > "$W/sl-target/sub/data"
+cat > "$W/sl-before.conf" <<EOF
+ro = $W/sl-target
+symlink = $W/sl-target $W/sl-link
+rw = $W/sl-target/sub
+EOF
+# cwd не через симлинк — тестируем bind rw-пути через симлинк
+out=$(bash "$PROJ/agent-sandbox" --config="$W/sl-before.conf" \
+  --cwd="$W/proj" -- /bin/sh -c '
+    cat "'"$W/sl-link"'/sub/data"
+    echo > "'"$W/sl-link"'/sub/probe" && echo writable || echo ro
+    rm -f "'"$W/sl-link"'/sub/probe"
+  ' 2>/dev/null)
+chk "данные через симлинк читаются" "sl-data" "$out"
+chk "запись через симлинк работает" "writable" "$out"
+
+# CWD через симлинк (как в оригинальном баге)
+# На хосте: $W/sl-real/sub — реальная директория,
+#           $W/sl-host-link -> $W/sl-real — симлинк на хосте
+# В конфиге: ro = $W/sl-real, symlink = $W/sl-real /inner-link
+# CWD = $W/sl-host-link/sub (существует на хосте через симлинк)
+mkdir -p "$W/sl-real/sub"
+echo "cwd-data" > "$W/sl-real/sub/data"
+ln -sfn "$W/sl-real" "$W/sl-host-link" 2>/dev/null || true
+cat > "$W/sl-cwd.conf" <<EOF
+ro = $W/sl-real
+symlink = $W/sl-real /inner-link
+EOF
+out=$(cd "$W/sl-host-link/sub" && bash "$PROJ/agent-sandbox" \
+  --config="$W/sl-cwd.conf" \
+  --cwd="$W/sl-host-link/sub" -- /bin/sh -c '
+    pwd
+    cat data
+    touch probe 2>/dev/null && echo writable || echo ro
+    rm -f probe
+  ' 2>/dev/null)
+chk "cwd через симлинк: данные" "cwd-data" "$out"
+chk "cwd через симлинк: запись" "writable" "$out"
+# pwd внутри покажет реальный путь (через симлинк наружу, но bwrap
+# разрешил его в /inner-link/sub — или $W/sl-real/sub — в зависимости
+# от того, как chdir обработал симлинк).
+out2=$(cd "$W/sl-host-link/sub" && bash "$PROJ/agent-sandbox" \
+  --config="$W/sl-cwd.conf" \
+  --cwd="$W/sl-host-link/sub" -- /bin/sh -c 'pwd' 2>/dev/null)
+chk "cwd через симлинк: pwd не пуст" "sub" "$out2"
+
 echo
 if [[ $fail -eq 0 ]]; then echo "ALL OK"; else echo "FAILURES"; fi
 exit $fail

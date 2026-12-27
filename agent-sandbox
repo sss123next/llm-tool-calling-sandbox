@@ -488,14 +488,40 @@ for _sl in "${SYMLINKS[@]}"; do
   fi
   _rc=0; _sl_placement "$_link" || _rc=$?
   case "$_rc" in
-    0) _SL_BEFORE+=(--symlink "$_target" "$_link") ;;
-    1) _SL_AFTER+=(--symlink "$_target" "$_link") ;;
+    0) _SL_BEFORE+=(--symlink "$_target" "$_link")
+       # Symlink ДО бандов: цель симлинка должна быть примонтирована
+       # прямо здесь, а не в сортированных бандах — иначе bwrap не
+       # сможет создать mount point сквозь симлинк, если цели там ещё
+       # нет (см. тест "order of binds" в tools/bwrap-symlink-order.sh).
+       # Ищем покрывающий банд в _LATE_BINDS и копируем его режим,
+       # чтобы не перебить ro на rw (или наоборот).  Если не покрыт —
+       # добавляем как rw (рабочая поверхность демона).
+       _tgt_kind=""
+       for _e in "${_LATE_BINDS[@]}"; do
+         _m="${_e#* }"; _m="${_m%/}"
+         if [[ "$_target" == "$_m" || "$_target" == "$_m"/* ]]; then
+           _tgt_kind="${_e%% *}"
+           break
+         fi
+       done
+       if [[ "$_tgt_kind" == "1" ]]; then
+         _SL_BEFORE+=(--ro-bind "$_target" "$_target")
+       else
+         _SL_BEFORE+=(--bind "$_target" "$_target")
+       fi
+       # Если цель не была покрыта — добавляем её в сортированные
+       # банды (чтобы она была доступна и после всех бандов).
+       if [[ -z "$_tgt_kind" ]]; then
+         _bind_add 0 "$_target"
+       fi
+       ;;
+    1) _SL_AFTER+=(--symlink "$_target" "$_link")
+       # Symlink ПОСЛЕ бандов: цель в сортированных бандах — норм,
+       # добавляем если не покрыта.
+       _sl_bound_at_or_above "$_target" || _bind_add 0 "$_target"
+       ;;
     *) echo "agent-sandbox: config symlink link path '$_link' is $_sl_reason, skipped" >&2 ;;
   esac
-  # Bind the target so the link resolves (rw: the daemon's work surface;
-  # an explicit `ro = TARGET` still wins — it is emitted later and covers
-  # this bind).  Skipped when a broader bind already exposes TARGET.
-  _sl_bound_at_or_above "$_target" || _bind_add 0 "$_target"
 done
 BWRAP_ARGS+=("${_SL_BEFORE[@]}")
 
