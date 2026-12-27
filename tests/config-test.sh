@@ -4,7 +4,10 @@
 #
 # Конфиг-матрица для tool-sandbox: лимиты + ro/rw whitelist
 PROJ=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-TSB="bash $PROJ/tool-sandbox"
+# env -u: тесты проверяют БЕЛЫЙ СПИСОК, а не унаследованный от agent-sandbox
+# файловый стек; сессийный env демона (TOOL_SANDBOX_SESSION/INHERIT) вложенные
+# вызовы унаследовали бы и ушли бы в ts-exec/inherit вместо whitelist-сборки
+TSB="env -u TOOL_SANDBOX_SESSION -u TOOL_SANDBOX_INHERIT bash $PROJ/tool-sandbox"
 CG=$($TSB --cgroup-base)/pool
 W=${XDG_RUNTIME_DIR:-/tmp}/tsconf; rm -rf $W; mkdir -p $W/rwd $W/rod; echo data > $W/rod/f
 # фикстура для проверки, что `~`/`$HOME` в конфиге раскрываются и путь реально
@@ -54,7 +57,9 @@ out=$(HOME=$W/home $TSB --config=$CFG --cwd=$W -- /bin/sh -c "test -r \$HOME/.co
 chk "ro=\$HOME/.config примонтирован" "RO-EXPAND" "$out"
 
 echo "--- 5. без конфига — поведение как раньше ---"
-$TSB --name=c3 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+# HOME=фикстура: в живом ~/.config может быть рабочий конфиг (шум, чужие
+# лимиты), а проверяем мы именно шаблонное молчание
+HOME=$W/home $TSB --name=c3 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
 P=$!; sleep 1
 m=$(cat $CG/c3/memory.max 2>&1)
 [[ "$m" != "209715200" ]] && echo "  OK   memory.max из pool ($m)" || { echo "  FAIL конфиг просочился"; fail=1; }
@@ -67,8 +72,30 @@ out=$(TOOL_SANDBOX_CONFIG=$CFG $TSB --cwd=$W -- /bin/sh -c : 2>&1)
 chk "env-путь работает" "unknown key" "$out"
 
 echo "--- 7. шаблон в ~/.config не мешает ---"
-out=$($TSB --cwd=$W -- /bin/sh -c : 2>&1)
+out=$(HOME=$W/home $TSB --cwd=$W -- /bin/sh -c : 2>&1)
 [[ -z "$out" ]] && echo "  OK   шаблон (все закомментировано) молчит" || { echo "  FAIL [$out]"; fail=1; }
+
+echo "--- 8. symlink директива ---"
+mkdir -p $W/tgt; echo linked > $W/tgt/f
+CFG2=$W/cfg2
+cat > "$CFG2" <<EOF
+ro = $W/rod
+rw = $W/rwd
+symlink = $W/rod /opt/tsvlink
+symlink = $W/nope-xyz /opt/tsbad
+symlink = only-one-field
+symlink = $W/tgt $W/rwd
+EOF
+out=$($TSB --config=$CFG2 --cwd=$W -- /bin/sh -c 'readlink /opt/tsvlink && cat /opt/tsvlink/f' 2>&1)
+chk "link создан, target резолвится" "$W/rod
+data" "$out"
+err=$($TSB --config=$CFG2 --cwd=$W -- /bin/sh -c : 2>&1)
+chk "warn: target отсутствует" "target missing" "$err"
+chk "warn: кривой формат" "expects 'target link'" "$err"
+chk "warn: link внутри бинда" "inside a bound path" "$err"
+[[ "$err" != *"unknown key"* ]] && echo "  OK   symlink не unknown key" || { echo "  FAIL [$err]"; fail=1; }
+out=$($TSB --cwd=$W --symlink="/etc /opt/tscli" -- /bin/sh -c 'test -s /opt/tscli/os-release && echo CLI-OK' 2>/dev/null)
+chk "--symlink= флаг" "CLI-OK" "$out"
 
 rm -rf $W
 [[ $fail == 0 ]] && echo "CONF PASS" || echo "CONF FAIL"

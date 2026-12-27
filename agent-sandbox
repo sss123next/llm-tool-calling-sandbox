@@ -315,14 +315,19 @@ declare -a _BIND_ORDER=()
 # or cgroup — see the header.
 BWRAP_ARGS+=(--unshare-user --unshare-ipc --unshare-uts)
 
-# Minimal /dev, plus the two devices a daemon actually misses without them:
-# pty allocation (agents spawn interactive shells) and POSIX shm (JVM, node).
+# Minimal /dev, plus pty allocation (agents spawn interactive shells) and
+# POSIX shm (JVM, node).  /dev/shm is a PRIVATE tmpfs, NOT the host's:
+# JVM/node only need a writable tmpfs there for their shared memory segments,
+# and binding the host's /dev/shm leaks those files after the sandbox exits.
+# The tmpfs is auto-cleaned when the mount namespace dies.
 if [[ "$DEV_MODE" == "full" ]]; then
   BWRAP_ARGS+=(--dev-bind /dev /dev)
+  # Override /dev/shm with a private tmpfs even in full mode
+  BWRAP_ARGS+=(--tmpfs /dev/shm)
 else
   BWRAP_ARGS+=(--dev /dev)
   [[ -e /dev/pts ]] && BWRAP_ARGS+=(--dev-bind /dev/pts /dev/pts)
-  [[ -e /dev/shm ]] && BWRAP_ARGS+=(--dev-bind /dev/shm /dev/shm)
+  BWRAP_ARGS+=(--tmpfs /dev/shm)
 fi
 # /proc is the host's: no pid namespace here, and a fresh procfs cannot be
 # mounted from an unprivileged userns that does not own the pid ns.
@@ -523,5 +528,48 @@ case "${SHELL:-}" in
   */sandbox-shell) ;;
   *) echo "agent-sandbox: NOTE SHELL='${SHELL:-}' — tool calls will NOT be sandboxed" >&2 ;;
 esac
+
+# --- Cleanup on daemon exit ---
+# When agent-sandbox (the parent sandbox for all tool calls) exits, sweep
+# session artifacts that were meant to be temporary: shared /tmp dirs whose
+# master is dead, dangling sockets and pidfiles.  Session masters for a named
+# session (TOOL_SANDBOX_SESSION) are killed first so the pdeathsig chain wipes
+# the entire pid namespace before we remove the on-disk tmp directory.
+_agent_cleanup() {
+  local _sd _session_name _master_pid
+  _sd="${XDG_RUNTIME_DIR:-/tmp}/tool-sandbox/sessions"
+  [[ -d "$_sd" ]] || return 0
+
+  # If a specific session was set, kill its master first.
+  _session_name="${TOOL_SANDBOX_SESSION:-}"
+  if [[ -n "$_session_name" ]]; then
+    _master_pid="$(cat "$_sd/$_session_name.sock.pid" 2>/dev/null || true)"
+    if [[ -n "$_master_pid" ]]; then
+      kill -9 "$_master_pid" 2>/dev/null || true
+    fi
+    # Remove the session's tmp, socket and pidfile unconditionally — the
+    # daemon that owned them is gone, so they will never be used again.
+    rm -rf -- "$_sd/$_session_name.tmp"
+    rm -f -- "$_sd/$_session_name.sock" "$_sd/$_session_name.sock.pid"
+  fi
+
+  # Sweep any orphaned session dirs (master pid dead, tmp dir older than
+  # 2 minutes — same heuristic as tool-sandbox's _ts_sweep_stale_tmp).
+  # This catches sessions started without an explicit TOOL_SANDBOX_SESSION.
+  local _now _d _pid _mtime
+  _now=$(date +%s)
+  for _d in "$_sd"/*.tmp "$_sd"/*.tmp.old-*; do
+    [[ -d "$_d" ]] || continue
+    _mtime=$(stat -c %Y "$_d" 2>/dev/null || echo 0)
+    (( _now - _mtime < 120 )) && continue
+    _pid=$( { tr -dc '0-9' < "${_d%.tmp}.sock.pid"; } 2>/dev/null || true)
+    if [[ -z "$_pid" ]] || ! kill -0 "$_pid" 2>/dev/null; then
+      rm -rf -- "$_d"
+      rm -f -- "${_d%.tmp}.sock" "${_d%.tmp}.sock.pid"
+    fi
+  done
+}
+trap _agent_cleanup EXIT
+trap _agent_cleanup INT TERM QUIT
 
 exec "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"

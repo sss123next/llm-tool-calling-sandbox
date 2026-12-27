@@ -570,11 +570,13 @@ fi
 # (parent) stays in the pool cgroup, so it can safely clean up
 # the per-call cgroup after the child exits.
 
-# Cleanup handler — removes the per-call cgroup.
+# Cleanup handler — removes the per-call cgroup, then sweeps session
+# artifacts if the session master is no longer alive.
 # NOTE: the tool-sandbox shell is NOT in the per-call cgroup
 # (the sandboxed command runs in a forked child that is), so rmdir
 # should succeed directly after the child exits.
 cleanup() {
+  # --- Remove the per-call cgroup ---
   if [[ -d "$CGROUP_INVOCATION" ]]; then
     # Kill any remaining processes (should be none if child exited cleanly)
     if [[ -s "$CGROUP_INVOCATION/cgroup.procs" ]]; then
@@ -592,6 +594,18 @@ cleanup() {
       sleep 0.1 2>/dev/null || true
       retry=$((retry + 1))
     done
+  fi
+
+  # --- Sweep orphaned session tmp (shared /tmp that outlived its master) ---
+  # If this call used a shared session tmp dir and the session master is
+  # dead (or was never alive — kill -9 of the parent tree), the tmp dir,
+  # socket and pidfile are now garbage: they will never be used again, and
+  # without a new session to trigger the stale sweep they stay forever.
+  if [[ -n "$SESS_TMP" && -d "$SESS_TMP" ]]; then
+    if ! "$TS_EXEC" ping --socket="${SESS_TMP%.tmp}.sock" 2>/dev/null; then
+      rm -rf -- "$SESS_TMP"
+      rm -f -- "${SESS_TMP%.tmp}.sock" "${SESS_TMP%.tmp}.sock.pid"
+    fi
   fi
 }
 trap cleanup EXIT
