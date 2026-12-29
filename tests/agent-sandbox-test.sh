@@ -196,6 +196,48 @@ out2=$(cd "$W/sl-host-link/sub" && bash "$PROJ/agent-sandbox" \
   --cwd="$W/sl-host-link/sub" -- /bin/sh -c 'pwd' 2>/dev/null)
 chk "cwd через симлинк: pwd не пуст" "sub" "$out2"
 
+echo "--- 10. --swap-max: TOOL_SANDBOX_AGENT_CG установлен ---"
+# Проверяем, что agent-sandbox нашёл свою cgroup и экспортировал TOOL_SANDBOX_AGENT_CG.
+# Саму запись memory.swap.max изнутри sandbox'а (user namespace) проверить нельзя,
+# т.к. cgroup fs read-only; на хосте (через systemd-run) запись работает.
+out=$(cd "$W/proj" && run "$W/agent.conf" '
+  if [ -n "$TOOL_SANDBOX_AGENT_CG" ]; then
+    if [ -f "/sys/fs/cgroup${TOOL_SANDBOX_AGENT_CG}/memory.swap.max" ]; then
+      echo "cg-ok"
+    else
+      echo "no-swapmax-file"
+    fi
+  else
+    echo "no-agent-cg"
+  fi
+' --swap-max=512M 2>/dev/null)
+chk "TOOL_SANDBOX_AGENT_CG + memory.swap.max" "cg-ok" "$out"
+
+echo "--- 11. --swap-max=0: TOOL_SANDBOX_AGENT_CG установлен ---"
+out=$(cd "$W/proj" && run "$W/agent.conf" '
+  if [ -n "$TOOL_SANDBOX_AGENT_CG" ]; then
+    echo "cg-set"
+  else
+    echo "no-agent-cg"
+  fi
+' --swap-max=0 2>/dev/null)
+chk "TOOL_SANDBOX_AGENT_CG exists" "cg-set" "$out"
+
+echo "--- 12. swap_max из конфига: TOOL_SANDBOX_AGENT_CG установлен ---"
+cat > "$W/swap.cfg" <<EOF
+ro = $W/ro
+rw = $W/rw
+swap_max = 256M
+EOF
+out=$(cd "$W/proj" && bash "$PROJ/agent-sandbox" --config="$W/swap.cfg" --cwd="$W/proj" -- sh -c '
+  if [ -n "$TOOL_SANDBOX_AGENT_CG" ]; then
+    echo "cg-set"
+  else
+    echo "no-agent-cg"
+  fi
+' 2>/dev/null)
+chk "TOOL_SANDBOX_AGENT_CG from config" "cg-set" "$out"
+
 echo
 if [[ $fail -eq 0 ]]; then echo "ALL OK"; else echo "FAILURES"; fi
 exit $fail

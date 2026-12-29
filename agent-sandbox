@@ -55,6 +55,8 @@
 #   --no-home-tmpfs     Bind the real $HOME (no isolation of dotfiles)
 #   --dev=minimal|full  minimal (default): --dev + host /dev/pts + /dev/shm;
 #                       full: bind the whole host /dev
+#   --swap-max=VAL      Per-call swap.max (e.g. 4G, 512M; 0 = no swap;
+#                       max = inherit from parent; default: mem/3)
 #   --no-default-ro     Do not bind the system paths (/nix, /etc, ...)
 #   --cgroup-base[=P]   Print the cgroup subtree and exit, or set it explicitly
 #   -h, --help          This text
@@ -67,6 +69,7 @@
 #   home_tmpfs = 0|1
 #   dev = minimal|full
 #   cgroup_base = PATH
+#   swap_max = VAL
 #   no_default_ro = 0|1
 #   symlink = TARGET LINK   create a symlink at LINK inside pointing to TARGET
 #                       (repeatable); TARGET is bound rw so the link resolves
@@ -118,6 +121,7 @@ CALLS=""
 HOME_TMPFS=""
 DEV_MODE=""
 NO_DEFAULT_RO=""
+SWAP_MAX=""
 CGROUP_BASE="${CGROUP_BASE:-}"
 PRINT_CGROUP_BASE=""
 
@@ -205,6 +209,7 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
                      *) echo "agent-sandbox: config: no_default_ro wants 0/1, got '$_val'" >&2 ;;
                    esac ;;
       cgroup_base) [[ -n "$CGROUP_BASE" ]] || CGROUP_BASE="$_val" ;;
+      swap_max)    SWAP_MAX="$_val" ;;
       symlink)     SYMLINKS+=("$_val") ;;
       *)           echo "agent-sandbox: config: unknown key '$_key'" >&2 ;;
     esac
@@ -227,6 +232,7 @@ while [[ $# -gt 0 ]]; do
     --no-default-ro) NO_DEFAULT_RO="1"; shift ;;
     --cgroup-base=*) CGROUP_BASE="${1#*=}"; shift ;;
     --cgroup-base)   PRINT_CGROUP_BASE="1"; shift ;;
+    --swap-max=*)    SWAP_MAX="${1#*=}"; shift ;;
     --symlink=*)     SYMLINKS+=("${1#*=}"); shift ;;
     --)              shift; break ;;
     -h|--help)
@@ -597,5 +603,63 @@ _agent_cleanup() {
 }
 trap _agent_cleanup EXIT
 trap _agent_cleanup INT TERM QUIT
+
+# --- Agent swap limit ---
+# Default: 1/3 of the cgroup's memory.max (typically set via systemd-run
+# MemoryMax).  "0" = no swap; any other value including "max" = as given.
+# The write targets our OWN cgroup (the systemd scope or user slice), so
+# it must be done BEFORE the exec — bwrap inherits the cgroup membership.
+# NB: inside the sandbox (after bwrap exec) /proc/self/cgroup becomes "/"
+# due to the user namespace; the real path is captured here.
+_agent_apply_swap_limit() {
+  local _self_cg _mem _swap _cgfile _pid _found
+  # Find our own cgroup path by scanning /sys/fs/cgroup/user.slice
+  # (avoids /proc/self/cgroup which is "/" under cgroup namespace).
+  _pid=$$
+  _found=""
+  while IFS= read -r _f; do
+    if grep -q "$_pid" "$_f" 2>/dev/null; then
+      _found="${_f%/*}"
+      break
+    fi
+  done < <(find /sys/fs/cgroup/user.slice -name cgroup.procs -type f 2>/dev/null)
+  if [[ -z "$_found" ]]; then
+    # Fall back to the root cgroup (unlikely, but possible)
+    while IFS= read -r _f; do
+      if grep -q "$_pid" "$_f" 2>/dev/null; then
+        _found="${_f%/*}"
+        break
+      fi
+    done < <(find /sys/fs/cgroup -maxdepth 1 -name cgroup.procs -type f 2>/dev/null)
+  fi
+  [[ -n "$_found" ]] || return 0
+  _self_cg="${_found#/sys/fs/cgroup}"
+  [[ -n "$_self_cg" ]] || _self_cg="/"
+
+  _mem="$(cat "${_found}/memory.max" 2>/dev/null || echo max)"
+  if [[ -z "$SWAP_MAX" ]]; then
+    # Default: 1/3 of memory.max, only if memory.max is finite
+    if [[ "$_mem" != "max" ]]; then
+      _swap=$(( _mem / 3 ))
+    fi
+  elif [[ "$SWAP_MAX" != "max" ]]; then
+    case "$SWAP_MAX" in
+      *[kK]) _swap=$(( ${SWAP_MAX%[kK]} * 1024 )) ;;
+      *[mM]) _swap=$(( ${SWAP_MAX%[mM]} * 1024 * 1024 )) ;;
+      *[gG]) _swap=$(( ${SWAP_MAX%[gG]} * 1024 * 1024 * 1024 )) ;;
+      *)     _swap="$SWAP_MAX" ;;
+    esac
+  fi
+  if [[ -n "${_swap+x}" ]]; then
+    _cgfile="${_found}/memory.swap.max"
+    if [[ -f "$_cgfile" ]]; then
+      echo "$_swap" > "$_cgfile" 2>/dev/null || true
+    fi
+  fi
+  # Export for processes inside the sandbox (tests, diagnostics)
+  export TOOL_SANDBOX_AGENT_CG="$_self_cg"
+}
+_agent_apply_swap_limit
+unset _agent_apply_swap_limit
 
 exec "$BWRAP" "${BWRAP_ARGS[@]}" -- "${COMMAND[@]}"
