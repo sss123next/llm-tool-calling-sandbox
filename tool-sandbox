@@ -176,6 +176,7 @@ declare -a ENV_VARS=()
 declare -a TMPFS_MOUNTS=()
 MEM=""
 MEM_HIGH=""
+SWAP_MAX=""
 PIDS=""
 CPU=""
 CWD=""
@@ -244,6 +245,7 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
     case "$_key" in
       mem)      MEM="$_val" ;;
       mem_high) MEM_HIGH="$_val" ;;
+      swap_max) SWAP_MAX="$_val" ;;
       cpu)      CPU="$_val" ;;
       pids)     PIDS="$_val" ;;
       # env wins over the config file: it is the escape hatch of the moment
@@ -275,6 +277,7 @@ while [[ $# -gt 0 ]]; do
     --config=*)     shift ;;  # consumed by the config loader above
     --mem=*)        MEM="${1#*=}"; shift ;;
     --mem-high=*)   MEM_HIGH="${1#*=}"; shift ;;
+    --swap-max=*)   SWAP_MAX="${1#*=}"; shift ;;
     --pids=*)       PIDS="${1#*=}"; shift ;;
     --cpu=*)        CPU="${1#*=}"; shift ;;
     --cwd=*)        CWD="${1#*=}"; shift ;;
@@ -312,11 +315,13 @@ while [[ $# -gt 0 ]]; do
       echo "  --kill-session=NAME     tear a session down (master + everything in its ns)"
       echo "  --shared-tmp/--private-tmp  share /tmp and /var/tmp across the calls of a"
       echo "                          session (default), or give every call a fresh tmpfs"
-      echo "  --config=PATH           config file with limits (mem/cpu/pids) and extra"
-      echo "                          ro/rw bind paths and symlink directives"
+      echo "  --config=PATH           config file with limits (mem/cpu/pids/swap) and"
+      echo "                          extra ro/rw bind paths and symlink directives"
       echo "                          (default ~/.config/tool-sandbox/config)"
       echo "  --symlink=\"TARGET LINK\"  create a symlink at LINK pointing to TARGET inside"
       echo "                          the sandbox, binding TARGET read-only (repeatable)"
+      echo "  --swap-max=VAL          Per-call swap.max (e.g. 4G, 512M; 0 = no swap;"
+      echo "                          max = inherit from ancestor; default: mem/2)"
       echo "  --cgroup-base           print the cgroup subtree for this uid and exit"
       echo "                          (override: CGROUP_BASE, config cgroup_base)"
       echo "  --inherit               caller is already sandboxed (agent-sandbox); inherit"
@@ -540,6 +545,27 @@ else
   POOL_MEM="$(cat "$PARENT_CG/memory.max" 2>/dev/null || echo max)"
   _cg_set "$CGROUP_INVOCATION/memory.max" "$POOL_MEM"
 fi
+
+# --- Swap limit ---
+# Default: half of effective memory.max.  "max" = inherit/disabled.
+# "0" = memory.swap.max=0 (no swap, strict OOM at memory.max).
+if [[ -z "$SWAP_MAX" ]]; then
+  _EFF_MEM="$(cat "$CGROUP_INVOCATION/memory.max" 2>/dev/null || echo max)"
+  if [[ "$_EFF_MEM" != "max" ]]; then
+    SWAP_BYTES=$(( _EFF_MEM / 2 ))
+  fi
+elif [[ "$SWAP_MAX" != "max" ]]; then
+  case "$SWAP_MAX" in
+    *[kK]) SWAP_BYTES=$(( ${SWAP_MAX%[kK]} * 1024 )) ;;
+    *[mM]) SWAP_BYTES=$(( ${SWAP_MAX%[mM]} * 1024 * 1024 )) ;;
+    *[gG]) SWAP_BYTES=$(( ${SWAP_MAX%[gG]} * 1024 * 1024 * 1024 )) ;;
+    *)     SWAP_BYTES="$SWAP_MAX" ;;
+  esac
+fi
+if [[ -n "${SWAP_BYTES+x}" ]]; then
+  _cg_set "$CGROUP_INVOCATION/memory.swap.max" "$SWAP_BYTES"
+fi
+unset _EFF_MEM
 
 if [[ -n "$MEM_HIGH" ]]; then
   case "$MEM_HIGH" in

@@ -97,5 +97,55 @@ chk "warn: link внутри бинда" "inside a bound path" "$err"
 out=$($TSB --cwd=$W --symlink="/etc /opt/tscli" -- /bin/sh -c 'test -s /opt/tscli/os-release && echo CLI-OK' 2>/dev/null)
 chk "--symlink= флаг" "CLI-OK" "$out"
 
+echo "--- 9. swap_max из конфига ---"
+CFG3=$W/cfg3
+cat > "$CFG3" <<EOF
+mem = 200M
+swap_max = 8G
+ro = $W/rod
+rw = $W/rwd
+EOF
+$TSB --config=$CFG3 --name=c9 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "swap_max=8G" "8589934592" "$(cat $CG/c9/memory.swap.max 2>&1)"
+chk "memory.max=200M (не тронут swap_max)" "209715200" "$(cat $CG/c9/memory.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 10. swap_max без swap_max в конфиге = memory.max / 2 ---"
+$TSB --config=$CFG --name=c10 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+# CFG задаёт mem=200M -> memory.max=209715200, без swap_max -> 209715200/2=104857600
+chk "swap_max default = mem/2" "104857600" "$(cat $CG/c10/memory.swap.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 11. --swap-max=4G перебивает конфиг ---"
+$TSB --config=$CFG3 --swap-max=4G --name=c11 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "swap-max CLI = 4G" "4294967296" "$(cat $CG/c11/memory.swap.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 12. --swap-max=0 (swap отключён) ---"
+$TSB --config=$CFG --swap-max=0 --name=c12 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "swap-max=0" "0" "$(cat $CG/c12/memory.swap.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 13. --swap-max=max (наследует от предка) ---"
+$TSB --config=$CFG --swap-max=max --name=c13 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "swap-max=max" "max" "$(cat $CG/c13/memory.swap.max 2>&1)"
+wait $P 2>/dev/null
+
+echo "--- 14. swap_max в env-конфиге ---"
+CFG4=$W/cfg4
+cat > "$CFG4" <<EOF
+mem = 512M
+swap_max = 256M
+EOF
+TOOL_SANDBOX_CONFIG=$CFG4 $TSB --name=c14 --cwd=$W -- /run/current-system/sw/bin/sleep 4 >/dev/null 2>&1 &
+P=$!; sleep 1
+chk "swap_max=256M из env-конфига" "268435456" "$(cat $CG/c14/memory.swap.max 2>&1)"
+wait $P 2>/dev/null
+
 rm -rf $W
 [[ $fail == 0 ]] && echo "CONF PASS" || echo "CONF FAIL"
